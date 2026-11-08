@@ -1,0 +1,2856 @@
+diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
+index 8f3cb32..a6a6f58 100644
+--- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
++++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c
+@@ -34,6 +34,16 @@
+ #include <Protocol/PlatformBootManager.h>
+ 
+ #include "PlatformBm.h"
++#include <Library/CacheMaintenanceLib.h>
++#include <Library/IoLib.h>
++#include <Library/PrintLib.h>
++#include <Library/NonDiscoverableDeviceRegistrationLib.h>
++#include <Protocol/BlockIo.h>
++#include <Protocol/SimpleFileSystem.h>
++#include <Protocol/Usb2HostController.h>
++#include <Protocol/UsbIo.h>
++#include <Protocol/SimplePointer.h>
++#include <Protocol/SimpleTextInEx.h>
+ 
+ #define DP_NODE_LEN(Type)                                                      \
+   {                                                                            \
+@@ -446,157 +456,2066 @@ VOID PlatformRegisterOptionsAndKeys(VOID)
+   UP.UnicodeChar  = CHAR_NULL;
+   Esc.ScanCode    = SCAN_ESC;
+   Esc.UnicodeChar = CHAR_NULL;
++  EFI_INPUT_KEY DOWN;
++  DOWN.ScanCode   = SCAN_DOWN;
++  DOWN.UnicodeChar = CHAR_NULL;
++
+   Status          = EfiBootManagerGetBootManagerMenu(&BootOption);
+   ASSERT_EFI_ERROR(Status);
++
+ #ifdef ENABLE_SIMPLE_INIT
++  UINT16 OptionSimpleInit = PlatformRegisterFvBootOption(
++      &gSimpleInitFileGuid, L"Simple Init", LOAD_OPTION_ACTIVE);
++  EfiBootManagerAddKeyOptionVariable(NULL, (UINT16)OptionSimpleInit, 0, &UP, NULL);
++  EfiBootManagerAddKeyOptionVariable(NULL, (UINT16)OptionSimpleInit, 0, &DOWN, NULL);
++#else
++  EfiBootManagerAddKeyOptionVariable(NULL, (UINT16)BootOption.OptionNumber, 0, &UP, NULL);
++  EfiBootManagerAddKeyOptionVariable(NULL, (UINT16)BootOption.OptionNumber, 0, &DOWN, NULL);
++#endif
++  ASSERT(Status == EFI_SUCCESS || Status == EFI_ALREADY_STARTED);
++}
++
++//
++// BDS Platform Functions
++//
++/**
++  Do the platform init, can be customized by OEM/IBV
++  Possible things that can be done in PlatformBootManagerBeforeConsole:
++  > Update console variable: 1. include hot-plug devices;
++  >                          2. Clear ConIn and add SOL for AMT
++  > Register new Driver#### or Boot####
++  > Register new Key####: e.g.: F12
++  > Signal ReadyToLock event
++  > Authentication action: 1. connect Auth devices;
++  >                        2. Identify auto logon user.
++**/
++
++// ============================================================
++// UFS 4.0 Storage BlockIo Protocol Implementation
++// ============================================================
++#define HCI_BASE  0x01D84000
++#define SMMU_BASE 0x15000000
++
++STATIC EFI_BLOCK_IO_MEDIA mUfsMedia = {
++  .MediaId          = SIGNATURE_32('u', 'f', 's', '0'),
++  .RemovableMedia   = FALSE,
++  .MediaPresent     = TRUE,
++  .LogicalPartition = FALSE,
++  .ReadOnly         = TRUE,
++  .WriteCaching     = FALSE,
++  .BlockSize        = 4096,
++  .IoAlign          = 4,
++  .LastBlock        = 0x07740000ULL, // ~512GB fallback
++  .LowestAlignedLba = 0,
++  .LogicalBlocksPerPhysicalBlock = 1,
++  .OptimalTransferLengthGranularity = 1
++};
++
++STATIC UINT64 mUfsUcdAddr = 0;
++STATIC volatile UINT32 *mUfsTrd = NULL;
++STATIC VOID *mUfsBounceBuf = NULL;
++
++#pragma pack(1)
++typedef struct {
++  VENDOR_DEVICE_PATH  Vendor;
++  EFI_DEVICE_PATH_PROTOCOL End;
++} CUSTOM_UFS_DEVICE_PATH;
++#pragma pack()
++
++STATIC CUSTOM_UFS_DEVICE_PATH mUfsDevicePath = {
++  .Vendor = {
++    .Header = {
++      .Type    = HARDWARE_DEVICE_PATH,
++      .SubType = HW_VENDOR_DP,
++      .Length  = { (UINT8)sizeof(VENDOR_DEVICE_PATH), (UINT8)(sizeof(VENDOR_DEVICE_PATH) >> 8) }
++    },
++    .Guid = { 0xd1162445, 0x0c99, 0x497e, { 0x8b, 0x36, 0x24, 0x26, 0x47, 0x98, 0x1e, 0x01 } }
++  },
++  .End = {
++    .Type    = END_DEVICE_PATH_TYPE,
++    .SubType = END_ENTIRE_DEVICE_PATH_SUBTYPE,
++    .Length  = { (UINT8)sizeof(EFI_DEVICE_PATH_PROTOCOL), 0 }
++  }
++};
++
++STATIC
++EFI_STATUS
++EFIAPI
++UfsBlockIoReset (
++  IN EFI_BLOCK_IO_PROTOCOL *This,
++  IN BOOLEAN                ExtendedVerification
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++UfsBlockIoReadBlocks (
++  IN EFI_BLOCK_IO_PROTOCOL *This,
++  IN UINT32                 MediaId,
++  IN EFI_LBA                Lba,
++  IN UINTN                  BufferSize,
++  OUT VOID                 *Buffer
++  )
++{
++  if (Buffer == NULL) return EFI_INVALID_PARAMETER;
++  if (BufferSize == 0) return EFI_SUCCESS;
++  if (BufferSize % 4096 != 0) return EFI_BAD_BUFFER_SIZE;
++  if (mUfsUcdAddr == 0 || mUfsTrd == NULL || mUfsBounceBuf == NULL) return EFI_NOT_READY;
++
++  UINTN TotalBlocks = BufferSize / 4096;
++  UINT8 *Dest = (UINT8 *)Buffer;
++
++  while (TotalBlocks > 0) {
++    UINT16 ChunkBlocks = (TotalBlocks > 16) ? 16 : (UINT16)TotalBlocks;
++    UINT32 ChunkBytes  = (UINT32)ChunkBlocks * 4096;
++
++    volatile UINT8 *Ucd = (volatile UINT8 *)(UINTN)mUfsUcdAddr;
++    ZeroMem((VOID *)Ucd, 512);
++
++    Ucd[0]  = 0x01; // COMMAND UPIU
++    Ucd[1]  = 0x40; // Data In (Read from device)
++    Ucd[2]  = 0x00; // LUN 0 = sda
++    Ucd[3]  = 0x01; // Task Tag
++    Ucd[12] = (UINT8)(ChunkBytes >> 24);
++    Ucd[13] = (UINT8)(ChunkBytes >> 16);
++    Ucd[14] = (UINT8)(ChunkBytes >> 8);
++    Ucd[15] = (UINT8)ChunkBytes;
++
++    Ucd[16] = 0x88; // SCSI READ (16)
++    Ucd[18] = (UINT8)(Lba >> 56);
++    Ucd[19] = (UINT8)(Lba >> 48);
++    Ucd[20] = (UINT8)(Lba >> 40);
++    Ucd[21] = (UINT8)(Lba >> 32);
++    Ucd[22] = (UINT8)(Lba >> 24);
++    Ucd[23] = (UINT8)(Lba >> 16);
++    Ucd[24] = (UINT8)(Lba >> 8);
++    Ucd[25] = (UINT8)Lba;
++    Ucd[26] = 0;
++    Ucd[27] = 0;
++    Ucd[28] = (UINT8)(ChunkBlocks >> 8);
++    Ucd[29] = (UINT8)ChunkBlocks;
++
++    volatile UINT32 *Prdt = (volatile UINT32 *)(UINTN)(mUfsUcdAddr + 0x60);
++    Prdt[0] = (UINT32)(UINTN)mUfsBounceBuf;
++    Prdt[1] = (UINT32)((UINT64)(UINTN)mUfsBounceBuf >> 32);
++    Prdt[2] = 0;
++    Prdt[3] = ChunkBytes - 1;
++
++    mUfsTrd[0] = 0x14000000;
++    mUfsTrd[1] = 0;
++    mUfsTrd[2] = 0x0F;
++    mUfsTrd[3] = 0;
++    mUfsTrd[4] = (UINT32)mUfsUcdAddr;
++    mUfsTrd[5] = (UINT32)(mUfsUcdAddr >> 32);
++    mUfsTrd[6] = 0x00080010;
++    mUfsTrd[7] = 0x00180001;
++
++    WriteBackDataCacheRange((VOID *)Ucd, 512);
++    WriteBackDataCacheRange((VOID *)mUfsTrd, 32);
++    WriteBackDataCacheRange(mUfsBounceBuf, ChunkBytes);
++    MemoryFence();
++
++    MmioWrite32(HCI_BASE + 0x60, 1);
++    MmioWrite32(HCI_BASE + 0x58, 1);
++
++    BOOLEAN Success = FALSE;
++    for (UINTN Poll = 0; Poll < 200000; Poll++) {
++      if ((MmioRead32(HCI_BASE + 0x58) & 1) == 0) {
++        Success = TRUE;
++        break;
++      }
++      gBS->Stall(5);
++    }
++
++    InvalidateDataCacheRange((VOID *)mUfsTrd, 32);
++    InvalidateDataCacheRange((VOID *)Ucd, 512);
++    InvalidateDataCacheRange(mUfsBounceBuf, ChunkBytes);
++    MemoryFence();
++
++    UINT32 Ocs = mUfsTrd[2] & 0xFF;
++    volatile UINT8 *Resp = (volatile UINT8 *)(UINTN)(mUfsUcdAddr + 32);
++    if (!Success || Ocs != 0 || Resp[7] != 0) {
++      return EFI_DEVICE_ERROR;
++    }
++
++    CopyMem(Dest, mUfsBounceBuf, ChunkBytes);
++    Dest += ChunkBytes;
++    Lba += ChunkBlocks;
++    TotalBlocks -= ChunkBlocks;
++  }
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++UfsBlockIoWriteBlocks (
++  IN EFI_BLOCK_IO_PROTOCOL *This,
++  IN UINT32                 MediaId,
++  IN EFI_LBA                Lba,
++  IN UINTN                  BufferSize,
++  IN VOID                  *Buffer
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++UfsBlockIoFlushBlocks (
++  IN EFI_BLOCK_IO_PROTOCOL *This
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC EFI_BLOCK_IO_PROTOCOL mUfsBlockIo = {
++  .Revision    = EFI_BLOCK_IO_PROTOCOL_REVISION,
++  .Reset       = UfsBlockIoReset,
++  .ReadBlocks  = UfsBlockIoReadBlocks,
++  .WriteBlocks = UfsBlockIoWriteBlocks,
++  .FlushBlocks = UfsBlockIoFlushBlocks,
++  .Media       = &mUfsMedia
++};
++
++// ============================================================
++// Qualcomm SM8550 SPMI Physical Button Global Input Driver
++// ============================================================
++#define SPMI_CORE_BASE         0x0C400000
++#define SPMI_CNFG_BASE         0x0C42D000
++#define SPMI_OBSRVR_BASE       0x0C440000
++#define SPMI_CHNLS_BASE        0x0C500000
++
++#define PMIC_ARB_VERSION       0x0000
++#define PMIC_ARB_FEATURES      0x0004
++#define PMIC_ARB_CMD           0x00
++#define PMIC_ARB_CONFIG        0x04
++#define PMIC_ARB_STATUS        0x08
++#define PMIC_ARB_WDATA0        0x10
++#define PMIC_ARB_RDATA0        0x18
++
++#define PMIC_ARB_OP_EXT_READL  1
++
++STATIC INT32   mPonApid         = -1;
++STATIC INT32   mGpioApid        = -1;
++STATIC BOOLEAN mVolUpPullUpInit = FALSE;
++STATIC UINT8   mVolUpBaseline   = 0xFF;
++
++STATIC EFI_INPUT_READ_KEY  mOrigConInReadKeyStroke = NULL;
++STATIC EFI_INPUT_RESET     mOrigConInReset = NULL;
++STATIC EFI_EVENT           mButtonTimerEvent = NULL;
++STATIC EFI_EVENT           mExitBootServicesEvent = NULL;
++
++#define KEY_QUEUE_SIZE 16
++STATIC EFI_INPUT_KEY mKeyQueue[KEY_QUEUE_SIZE];
++STATIC UINTN         mKeyQueueHead = 0;
++STATIC UINTN         mKeyQueueTail = 0;
++
++STATIC UINTN   mVolDownHoldCount = 0;
++STATIC UINTN   mVolUpHoldCount   = 0;
++STATIC UINTN   mPowerHoldCount   = 0;
++STATIC BOOLEAN mPowerEscFired    = FALSE;
++
++STATIC
++INT32
++SpmiFindApid (UINT16 TargetPpid)
++{
++  UINT32 HwVer = MmioRead32 (SPMI_CORE_BASE + PMIC_ARB_VERSION);
++  UINT32 ApidCount = MmioRead32 (SPMI_CORE_BASE + PMIC_ARB_FEATURES) & 0x7FF;
++  UINT32 PrimaryBase;
++  UINT32 SecondaryBase;
++  UINT32 i;
++
++  if (ApidCount == 0 || ApidCount > 1024) {
++    ApidCount = 512;
++  }
++
++  if (HwVer >= 0x70000000) {
++    PrimaryBase   = 0x2000;
++    SecondaryBase = 0x900;
++  } else {
++    PrimaryBase   = 0x900;
++    SecondaryBase = 0x2000;
++  }
++
++  for (i = 0; i < ApidCount; i++) {
++    UINT32 RegVal = MmioRead32 (SPMI_CORE_BASE + PrimaryBase + 4 * i);
++    UINT16 Ppid = (UINT16)((RegVal >> 8) & 0xFFF);
++    if (Ppid == TargetPpid) {
++      return (INT32)i;
++    }
++  }
++
++  for (i = 0; i < ApidCount; i++) {
++    UINT32 RegVal = MmioRead32 (SPMI_CORE_BASE + SecondaryBase + 4 * i);
++    UINT16 Ppid = (UINT16)((RegVal >> 8) & 0xFFF);
++    if (Ppid == TargetPpid) {
++      return (INT32)i;
++    }
++  }
++
++  return -1;
++}
++
++STATIC
++EFI_STATUS
++SpmiReadByte (INT32 Apid, UINT8 RegOffset, UINT8 *OutByte)
++{
++  UINT32 HwVer;
++  UINT32 ObsOffset;
++  UINT32 Cmd;
++  UINT32 Timeout;
++
++  if (Apid < 0 || OutByte == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  HwVer = MmioRead32 (SPMI_CORE_BASE + PMIC_ARB_VERSION);
++  if (HwVer >= 0x70000000) {
++    ObsOffset = 0x20 * (UINT32)Apid;
++  } else {
++    ObsOffset = 0x80 * (UINT32)Apid;
++  }
++
++  Cmd = ((UINT32)PMIC_ARB_OP_EXT_READL << 27) | (((UINT32)RegOffset & 0xFF) << 4);
++
++  MmioWrite32 (SPMI_OBSRVR_BASE + ObsOffset + PMIC_ARB_CMD, Cmd);
++
++  for (Timeout = 0; Timeout < 2000; Timeout++) {
++    UINT32 Status = MmioRead32 (SPMI_OBSRVR_BASE + ObsOffset + PMIC_ARB_STATUS);
++    if (Status & 1) {
++      if (Status & 0x7E) {
++        return EFI_DEVICE_ERROR;
++      }
++      *OutByte = (UINT8)(MmioRead32 (SPMI_OBSRVR_BASE + ObsOffset + PMIC_ARB_RDATA0) & 0xFF);
++      return EFI_SUCCESS;
++    }
++    gBS->Stall (5);
++  }
++
++  return EFI_TIMEOUT;
++}
++
++STATIC
++VOID
++InitSpmiButtons (VOID)
++{
++  mPonApid  = SpmiFindApid (0x0013); // Slave 0, PON 0x1300
++  mGpioApid = SpmiFindApid (0x018D); // Slave 1, PM8550 GPIO6 0x8D00
++  if (mGpioApid < 0) {
++    mGpioApid = SpmiFindApid (0x0186);
++  }
++
++  if (mGpioApid >= 0) {
++    UINT8 InitialGpio = 0;
++    if (!EFI_ERROR (SpmiReadByte (mGpioApid, 0x10, &InitialGpio))) {
++      mVolUpBaseline = InitialGpio & 0x01;
++      mVolUpPullUpInit = TRUE;
++    }
++  }
++}
++
++STATIC
++VOID
++GetPhysicalButtonState (
++  OUT BOOLEAN *VolUp,
++  OUT BOOLEAN *VolDown,
++  OUT BOOLEAN *Power,
++  OUT UINT8   *RawPon,
++  OUT UINT8   *RawGpio
++  )
++{
++  *VolUp   = FALSE;
++  *VolDown = FALSE;
++  *Power   = FALSE;
++  *RawPon  = 0;
++  *RawGpio = 0;
++
++  if (mPonApid >= 0) {
++    UINT8 PonVal = 0;
++    if (!EFI_ERROR (SpmiReadByte (mPonApid, 0x10, &PonVal))) {
++      *RawPon = PonVal;
++      if ((PonVal & 0x81) != 0) {
++        *Power = TRUE;
++      }
++      if ((PonVal & 0x42) != 0) {
++        *VolDown = TRUE;
++      }
++    }
++  }
++
++  if (mGpioApid >= 0) {
++    UINT8 GpioVal = 0;
++    if (!EFI_ERROR (SpmiReadByte (mGpioApid, 0x10, &GpioVal))) {
++      *RawGpio = GpioVal;
++      UINT8 CurrentState = GpioVal & 0x01;
++      if (mVolUpPullUpInit) {
++        if (CurrentState != mVolUpBaseline) {
++          *VolUp = TRUE;
++        }
++      } else {
++        if (CurrentState == 0) {
++          *VolUp = TRUE;
++        }
++      }
++    }
++  }
++}
++
++STATIC
++VOID
++EnqueueKey (UINT16 ScanCode, CHAR16 UnicodeChar)
++{
++  UINTN NextHead = (mKeyQueueHead + 1) % KEY_QUEUE_SIZE;
++  if (NextHead != mKeyQueueTail) {
++    mKeyQueue[mKeyQueueHead].ScanCode    = ScanCode;
++    mKeyQueue[mKeyQueueHead].UnicodeChar = UnicodeChar;
++    mKeyQueueHead = NextHead;
++  }
++}
++
++STATIC
++BOOLEAN
++DequeueKey (EFI_INPUT_KEY *Key)
++{
++  if (mKeyQueueHead == mKeyQueueTail) {
++    return FALSE;
++  }
++  *Key = mKeyQueue[mKeyQueueTail];
++  mKeyQueueTail = (mKeyQueueTail + 1) % KEY_QUEUE_SIZE;
++  return TRUE;
++}
++
++STATIC
++VOID
++EFIAPI
++ButtonTimerCallback (
++  IN EFI_EVENT Event,
++  IN VOID     *Context
++  )
++{
++  BOOLEAN VolUp = FALSE, VolDown = FALSE, Power = FALSE;
++  UINT8 RawPon = 0, RawGpio = 0;
++  BOOLEAN HasNewKey = FALSE;
++
++  GetPhysicalButtonState(&VolUp, &VolDown, &Power, &RawPon, &RawGpio);
++
++  if (VolDown) {
++    if (mVolDownHoldCount == 0 || (mVolDownHoldCount > 16 && (mVolDownHoldCount % 6) == 0)) {
++      EnqueueKey(SCAN_DOWN, CHAR_NULL);
++      HasNewKey = TRUE;
++    }
++    mVolDownHoldCount++;
++  } else {
++    mVolDownHoldCount = 0;
++  }
++
++  if (VolUp) {
++    if (mVolUpHoldCount == 0 || (mVolUpHoldCount > 16 && (mVolUpHoldCount % 6) == 0)) {
++      EnqueueKey(SCAN_UP, CHAR_NULL);
++      HasNewKey = TRUE;
++    }
++    mVolUpHoldCount++;
++  } else {
++    mVolUpHoldCount = 0;
++  }
++
++  if (Power) {
++    mPowerHoldCount++;
++    if (mPowerHoldCount == 40) { // 1.0s
++      EnqueueKey(SCAN_ESC, CHAR_NULL);
++      HasNewKey = TRUE;
++      mPowerEscFired = TRUE;
++    }
++  } else {
++    if (!mPowerEscFired && mPowerHoldCount > 1 && mPowerHoldCount < 40) {
++      EnqueueKey(SCAN_NULL, CHAR_CARRIAGE_RETURN);
++      HasNewKey = TRUE;
++    }
++    mPowerHoldCount = 0;
++    mPowerEscFired = FALSE;
++  }
++
++  if (HasNewKey) {
++    if (gST->ConIn != NULL && gST->ConIn->WaitForKey != NULL) {
++      gBS->SignalEvent(gST->ConIn->WaitForKey);
++    }
++  }
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++HookedConInReadKeyStroke (
++  IN  EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This,
++  OUT EFI_INPUT_KEY                  *Key
++  )
++{
++  if (Key == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  if (DequeueKey(Key)) {
++    return EFI_SUCCESS;
++  }
++
++  if (mOrigConInReadKeyStroke != NULL) {
++    return mOrigConInReadKeyStroke(This, Key);
++  }
++
++  return EFI_NOT_READY;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++HookedConInReset (
++  IN EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This,
++  IN BOOLEAN                        ExtendedVerification
++  )
++{
++  mKeyQueueHead = 0;
++  mKeyQueueTail = 0;
++  mVolDownHoldCount = 0;
++  mVolUpHoldCount = 0;
++  mPowerHoldCount = 0;
++  mPowerEscFired = FALSE;
++
++  if (mOrigConInReset != NULL) {
++    return mOrigConInReset(This, ExtendedVerification);
++  }
++  return EFI_SUCCESS;
++}
++
++STATIC
++VOID
++EFIAPI
++OnExitBootServices (
++  IN EFI_EVENT Event,
++  IN VOID     *Context
++  )
++{
++  if (mButtonTimerEvent != NULL) {
++    gBS->SetTimer(mButtonTimerEvent, TimerCancel, 0);
++    gBS->CloseEvent(mButtonTimerEvent);
++    mButtonTimerEvent = NULL;
++  }
++}
++
++STATIC EFI_IMAGE_START mOrigStartImage = NULL;
++
++/**
++  Tell a real OS loader apart from internal firmware apps (Boot Menu, UiApp...).
++
++  The graphical Boot Menu is started through StartImage just like bootmgfw.efi
++  is, but it is loaded from a firmware volume and therefore has no MEDIA
++  FILEPATH node. Tearing the button hook down for it makes the menu impossible
++  to navigate: the SPMI timer that feeds the volume keys is cancelled and the
++  power key loses its Enter/Esc mapping.
++**/
++STATIC
++BOOLEAN
++IsOsLoader (
++  IN EFI_HANDLE ImageHandle
++  )
++{
++  EFI_DEVICE_PATH_PROTOCOL *Dp;
++  FILEPATH_DEVICE_PATH     *Fp;
++
++  Dp = DevicePathFromHandle (ImageHandle);
++  if (Dp == NULL) {
++    return FALSE;
++  }
++
++  for (; !IsDevicePathEnd (Dp); Dp = NextDevicePathNode (Dp)) {
++    if ((DevicePathType (Dp) == MEDIA_DEVICE_PATH) &&
++        (DevicePathSubType (Dp) == MEDIA_FILEPATH_DP)) {
++      Fp = (FILEPATH_DEVICE_PATH *)Dp;
++      if ((StrStr (Fp->PathName, L"bootmgfw.efi") != NULL) ||
++          (StrStr (Fp->PathName, L"bootx64.efi") != NULL) ||
++          (StrStr (Fp->PathName, L".efi") != NULL)) {
++        return TRUE;
++      }
++    }
++  }
++
++  return FALSE;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++HookedStartImage (
++  IN EFI_HANDLE  ImageHandle,
++  OUT UINTN      *ExitDataSize,
++  OUT CHAR16     **ExitData OPTIONAL
++  )
++{
++  //
++  // Keep the button hook (and its SPMI timer) alive for firmware apps such as
++  // the Boot Menu. Only a genuine OS loader gets the teardown, and only then
++  // do we restore the original StartImage so the hook cannot fire again.
++  //
++  Print (L"[BTN] StartImage h=%p dp=%p os=%d\n",
++         ImageHandle,
++         DevicePathFromHandle (ImageHandle),
++         IsOsLoader (ImageHandle));
++
++  if (!IsOsLoader (ImageHandle)) {
++    DEBUG ((DEBUG_WARN, "[BTN] non-OS image started, button hook kept alive\n"));
++    if (mOrigStartImage != NULL) {
++      return mOrigStartImage (ImageHandle, ExitDataSize, ExitData);
++    }
++    return EFI_SUCCESS;
++  }
++
++  //
++  // 1. Cancel SPMI button timer before handing over to the OS loader. This
++  //    avoids timer re-entrancy during bootmgfw.efi startup.
++  //
++  if (mButtonTimerEvent != NULL) {
++    gBS->SetTimer (mButtonTimerEvent, TimerCancel, 0);
++    gBS->CloseEvent (mButtonTimerEvent);
++    mButtonTimerEvent = NULL;
++  }
++
++  //
++  // 2. Restore original ConIn functions to clean firmware defaults.
++  //
++  if (gST->ConIn != NULL) {
++    if (mOrigConInReadKeyStroke != NULL) {
++      gST->ConIn->ReadKeyStroke = mOrigConInReadKeyStroke;
++      mOrigConInReadKeyStroke = NULL;
++    }
++    if (mOrigConInReset != NULL) {
++      gST->ConIn->Reset = mOrigConInReset;
++      mOrigConInReset = NULL;
++    }
++  }
++
++  //
++  // 3. Touch pins were armed in PlatformBootManagerAfterConsole(). Do NOT
++  //    touch TLMM here: a reset at this point looks exactly like "Windows
++  //    won't boot".
++  //
++  DEBUG ((DEBUG_WARN, "[TOUCH-HW] pins were armed in AfterConsole, skip re-arm\n"));
++
++  //
++  // 4. Restore original StartImage and launch the loader.
++  //
++  if (mOrigStartImage != NULL) {
++    gBS->StartImage = mOrigStartImage;
++    return mOrigStartImage (ImageHandle, ExitDataSize, ExitData);
++  }
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++VOID
++InstallButtonConInHook (VOID)
++{
++  InitSpmiButtons();
++
++  if (gST->ConIn != NULL) {
++    if (mOrigConInReadKeyStroke == NULL) {
++      mOrigConInReadKeyStroke = gST->ConIn->ReadKeyStroke;
++      gST->ConIn->ReadKeyStroke = HookedConInReadKeyStroke;
++    }
++    if (mOrigConInReset == NULL) {
++      mOrigConInReset = gST->ConIn->Reset;
++      gST->ConIn->Reset = HookedConInReset;
++    }
++  }
++
++  if (mButtonTimerEvent == NULL) {
++    EFI_STATUS Status = gBS->CreateEvent(
++                               EVT_TIMER | EVT_NOTIFY_SIGNAL,
++                               TPL_CALLBACK,
++                               ButtonTimerCallback,
++                               NULL,
++                               &mButtonTimerEvent
++                               );
++    if (!EFI_ERROR(Status)) {
++      gBS->SetTimer(mButtonTimerEvent, TimerPeriodic, 250000); // 25ms
++    }
++  }
++
++  if (mExitBootServicesEvent == NULL) {
++    gBS->CreateEvent(
++           EVT_SIGNAL_EXIT_BOOT_SERVICES,
++           TPL_NOTIFY,
++           OnExitBootServices,
++           NULL,
++           &mExitBootServicesEvent
++           );
++  }
++
++  if (mOrigStartImage == NULL) {
++    mOrigStartImage = gBS->StartImage;
++    gBS->StartImage = HookedStartImage;
++  }
++}
++
++STATIC
++INTN
++GetBootOptionPriority (CONST CHAR16 *Desc)
++{
++  if (Desc == NULL) return 100;
++  if (StrStr(Desc, L"Simple Init") != NULL) return 1;
++  if (StrStr(Desc, L"Windows") != NULL || StrStr(Desc, L"bootaa64") != NULL || StrStr(Desc, L"UEFI OS") != NULL) return 2;
++  if (StrStr(Desc, L"Shell") != NULL) return 3;
++  if (StrStr(Desc, L"Storage") != NULL || StrStr(Desc, L"UAS") != NULL) return 4;
++  if (StrStr(Desc, L"other slot") != NULL || StrStr(Desc, L"Switch") != NULL) return 5;
++  return 50;
++}
++
++STATIC
++INTN
++EFIAPI
++CompareBootOption (
++  CONST VOID *Left,
++  CONST VOID *Right
++  )
++{
++  CONST EFI_BOOT_MANAGER_LOAD_OPTION *OptLeft = (CONST EFI_BOOT_MANAGER_LOAD_OPTION *)Left;
++  CONST EFI_BOOT_MANAGER_LOAD_OPTION *OptRight = (CONST EFI_BOOT_MANAGER_LOAD_OPTION *)Right;
++
++  return GetBootOptionPriority(OptLeft->Description) - GetBootOptionPriority(OptRight->Description);
++}
++
++STATIC
++VOID
++EnsureSimpleInitFirst (VOID)
++{
++  EfiBootManagerSortLoadOptionVariable(LoadOptionTypeBoot, CompareBootOption);
++}
++
++STATIC
++VOID
++InitQualcommUsbHardware (VOID)
++{
++  UINT32 Val;
++  UINTN  Timeout;
++
++  DEBUG((DEBUG_WARN, "[USB-HW] Starting Qualcomm SM8550 USB Hardware Init...\n"));
++
++  // 1. Power on USB Core GDSC (0x00139004)
++  MmioAnd32(0x00139004, ~BIT0);
++  for (Timeout = 0; Timeout < 20000; Timeout++) {
++    if ((MmioRead32(0x00139004) & BIT31) != 0) {
++      break;
++    }
++    gBS->Stall(10);
++  }
++
++  // 2. Power on USB PHY GDSC (0x00150018)
++  MmioAnd32(0x00150018, ~BIT0);
++  for (Timeout = 0; Timeout < 20000; Timeout++) {
++    if ((MmioRead32(0x00150018) & BIT31) != 0) {
++      break;
++    }
++    gBS->Stall(10);
++  }
++
++  // 3. Clear/Deassert Resets
++  MmioWrite32(0x00139000, 0); // GCC_USB30_PRIM_BCR
++  MmioWrite32(0x00150008, 0); // GCC_USB3_DP_PHY_PRIM_BCR
++
++  // 4. Ensure Master Clock RCG is enabled and running
++  Val = MmioRead32(0x00139014);
++  if ((Val & 0x700) == 0 && (Val & 0x1F) == 0) {
++    MmioWrite32(0x00139014, 0);
++  }
++  MmioOr32(0x00139010, BIT0 | BIT1); // ROOT_EN | UPDATE
++  for (Timeout = 0; Timeout < 5000; Timeout++) {
++    if ((MmioRead32(0x00139010) & BIT1) == 0) {
++      break;
++    }
++    gBS->Stall(10);
++  }
++
++  // 5. Enable Branch Clocks
++  MmioOr32(0x00139018, BIT0); // Master CLK CBCR
++  for (Timeout = 0; Timeout < 5000; Timeout++) {
++    if ((MmioRead32(0x00139018) & BIT31) == 0) {
++      break;
++    }
++    gBS->Stall(10);
++  }
++
++  MmioOr32(0x00139024, BIT0); // Mock UTMI CLK CBCR
++  MmioOr32(0x00139028, BIT0); // Sleep CLK CBCR
++  MmioOr32(0x0013908C, BIT0); // Aggre NoC AXI CLK CBCR
++
++  // 6. QSCRATCH Wrapper Configuration (Base: 0x0A6F8800)
++  MmioOr32(0x0A6F8808, BIT8); // PIPE_UTMI_CLK_DIS = 1
++  gBS->Stall(100);
++  MmioOr32(0x0A6F8808, BIT0 | BIT3); // PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW
++  gBS->Stall(100);
++  MmioAnd32(0x0A6F8808, ~BIT8); // PIPE_UTMI_CLK_DIS = 0 (un-gate)
++  gBS->Stall(100);
++
++  // Set VBUS valid override in QSCRATCH (do not assert LANE0_PWR_PRESENT to avoid fake SS link)
++  MmioOr32(0x0A6F8810, BIT28 | BIT20); // SW_SESSVLD_SEL | UTMI_OTG_VBUS_VALID
++
++  // 7. Suspend USB 3.0 SS PHY in DWC3 to force pure USB 2.0 High-Speed operation
++  // GUSB3PIPECTL(0) at 0x0A60C2C0: Bit 17 = SUSPHY (Suspend PHY)
++  MmioOr32(0x0A60C2C0, BIT17);
++
++  // 8. Force DWC3 GCTL into Host Mode
++  Val = MmioRead32(0x0A60C110);
++  Val = (Val & ~(0x3 << 12)) | (0x1 << 12);
++  MmioWrite32(0x0A60C110, Val);
++
++  // 9. Parade PS5169: Keep Disabled (GPIO 7 = 0)
++  // Isolates DP Alt Mode collision with Dual-DSI internal screen!
++  MmioWrite32(0x0F107004, 0); // Out = 0
++  MmioWrite32(0x0F107000, (1 << 9) | (2 << 6) | 1); // OE = 1, Drive = 2, Pull-down = 1
++  MmioWrite32(0x0F107004, 0); // Ensure Out = 0
++
++  // 10. Wake up Synopsys eUSB2 PHY at 0x088E3000 from Deep Suspend
++  // Enable Common Control Override
++  MmioOr32(0x088E3000 + 0x94, BIT1); // CMN_CTRL_OVERRIDE_EN
++  gBS->Stall(50);
++  // Force USB2_SUSPEND_N = 1 (exit Deep Suspend), USB2_SUSPEND_N_SEL = 1, VBUSVLDEXT0 = 1, VBUS_DET_EXT_SEL = 1
++  MmioOr32(0x088E3000 + 0x64, BIT4 | BIT3 | BIT2 | BIT0);
++  gBS->Stall(50);
++
++  // 11. Clear SUSPHY and PHYSOFTRST in DWC3 GUSB2PHYCFG0 (0x0A60C200)
++  // Prevents DWC3 controller from asserting suspend to eUSB2 PHY!
++  MmioAnd32(0x0A60C200, ~(BIT6 | BIT3));
++
++  DEBUG((DEBUG_WARN, "[USB-HW] Complete: Core GDSC=0x%08x, PHY GDSC=0x%08x, GCTL=0x%08x, EUSB2_CTRL2=0x%08x\n",
++         MmioRead32(0x00139004), MmioRead32(0x00150018), MmioRead32(0x0A60C110), MmioRead32(0x088E3000 + 0x64)));
++}
++
++//
++// Hardware Pinmux & Power Init for Novatek NT36532 Touchscreen
++//
++// IMPORTANT: SM8550 TLMM is ONE flat block at 0x0F000000 (not 0x0F100000),
++// one 4KB page per pin, no "+1" in the index. Verified against
++// drivers/pinctrl/qcom/pinctrl-sm8550.c and /sys/kernel/debug/pinctrl/f000000.pinctrl
++//   CFG = TLMM + pin*0x1000 + 0x00  : mux=bit[5:2] pull=bit[1:0] drv=bit[8:6] oe=bit9
++//   IO  = TLMM + pin*0x1000 + 0x04  : bit0 = in level, bit1 = out level
++//
++#define TLMM_BASE         0x0F000000
++#define GPIO_CFG(pin)     (TLMM_BASE + (pin) * 0x1000)
++#define GPIO_INOUT(pin)   (TLMM_BASE + (pin) * 0x1000 + 0x04)
++
++#define PIN_RST   24
++#define PIN_INT   25
++#define PIN_MISO  44
++#define PIN_MOSI  45
++#define PIN_CLK   46
++#define PIN_CS    47
++
++//
++// v83: NOTHING is touched here any more.
++//
++// Why: in v81 the first TLMM access at 0x0F0xxxxx hit an unmapped page and
++// produced a "Translation Fault" dump. In v82 the page was mapped and the very
++// same access turned into a silent black-screen reset, which is the signature of
++// an XPU / SError (asynchronous external abort) rather than an MMU fault.
++//
++// We also cannot print anything here: PlatformBootManagerBeforeConsole() runs
++// before the console exists, so a crash at this point is completely blind.
++// Therefore all touch register work moved to PlatformBootManagerAfterConsole()
++// where Print() works and every step is also written to \TOUCHLOG.TXT on the ESP.
++//
++STATIC
++VOID
++InitTouchHardware (VOID)
++{
++  DEBUG((DEBUG_WARN, "[TOUCH-HW] deferred to AfterConsole (logging enabled)\n"));
++}
++
++//
++// Minimal QUPv3_1 SE4 SPI (PIO/FIFO) probe.
++// Purely diagnostic: proves pinmux + SE clock + bus path on the boot screen.
++//
++#define TOUCH_SE_BASE   0x00A90000
++
++//
++// Set to 1 only after the pure-TLMM steps are proven safe.
++// v82 died silently the first time QUP SE4 @0xA90000 was touched, and we cannot
++// yet tell TLMM from QUP, so v83 isolates them: TLMM only, no QUP at all.
++//
++#define TOUCH_TEST_QUP   0
++
++#if TOUCH_TEST_QUP
++
++STATIC
++UINT32
++TouchSeRd (
++  UINT32 Off
++  )
++{
++  return MmioRead32 (TOUCH_SE_BASE + Off);
++}
++
++STATIC
++VOID
++TouchSeWr (
++  UINT32 Off,
++  UINT32 Val
++  )
++{
++  MmioWrite32 (TOUCH_SE_BASE + Off, Val);
++}
++
++STATIC
++BOOLEAN
++TouchSpiXfer (
++  IN  UINT8 *Tx,
++  IN  UINT32 TxLen,
++  OUT UINT8 *Rx,
++  IN  UINT32 RxLen
++  )
++{
++  UINT32  Cmd, Total, Spin, TxPushed, RxGot, Irq, Wc, Word, Depth, i;
++  UINT8  *P;
++
++  if (TxLen != 0 && RxLen != 0) {
++    Cmd = 3;
++  } else if (TxLen != 0) {
++    Cmd = 1;
++  } else {
++    Cmd = 2;
++  }
++  Total = (TxLen > RxLen) ? TxLen : RxLen;
++
++  Depth = (TouchSeRd (0xE24) >> 16) & 0xFF;
++  if (Depth == 0 || Depth > 64) {
++    Depth = 16;
++  }
++
++  TouchSeWr (0x618, 0xFFFFFFFF);   // M_IRQ_CLEAR
++  TouchSeWr (0x26C, TxLen);        // SPI_TX_TRANS_LEN
++  TouchSeWr (0x270, RxLen);        // SPI_RX_TRANS_LEN
++  TouchSeWr (0x600, Cmd << 27);    // M_CMD0
++
++  Irq      = 0;
++  TxPushed = 0;
++  RxGot    = 0;
++
++  for (Spin = 0; Spin < 100000; Spin++) {
++    Irq = TouchSeRd (0x610);
++    if ((Irq & 0x3F) != 0) {
++      break;
++    }
++
++    while (TxPushed < Total) {
++      Wc = TouchSeRd (0x800) & 0x0FFFFFFF;
++      if ((Wc + 4) > Depth) {
++        break;
++      }
++      Word = 0;
++      P    = (UINT8 *)&Word;
++      for (i = 0; i < 4; i++) {
++        P[i] = ((TxPushed < TxLen) && (Tx != NULL)) ? Tx[TxPushed] : 0;
++        TxPushed++;
++      }
++      TouchSeWr (0x700, Word);
++    }
++
++    while (RxGot < Total) {
++      Wc = TouchSeRd (0x804) & 0x01FFFFFF;
++      if (Wc == 0) {
++        break;
++      }
++      Word = TouchSeRd (0x780);
++      P    = (UINT8 *)&Word;
++      for (i = 0; i < 4; i++) {
++        if ((RxGot < RxLen) && (Rx != NULL)) {
++          Rx[RxGot] = P[i];
++        }
++        RxGot++;
++      }
++    }
++    gBS->Stall (2);
++  }
++
++  TouchSeWr (0x618, 0xFFFFFFFF);
++  return (BOOLEAN)((Irq & 0x01) != 0);
++}
++
++STATIC
++VOID
++TouchSpiSelfTest (
++  VOID
++  )
++{
++  UINT8    Tx[16];
++  UINT8    Rx[16];
++  UINT32   FwRev;
++  BOOLEAN  Ok, Lb;
++
++  FwRev = TouchSeRd (0x068);
++
++  // QUP clocks (keep, do not disable anything)
++  MmioOr32 (0x00152008, (1 << 26) | (1 << 21) | (1 << 20) | (1 << 19) | (1 << 18));
++
++  // FIFO/PIO mode, 8-bit words, 4 per FIFO entry, MSB first, SPI mode 0, CS0
++  TouchSeWr (0x024, 0x7F);            // GENI_OUTPUT_CTRL
++  TouchSeWr (0x020, 1);               // GENI_FORCE_DEFAULT_REG
++  TouchSeWr (0x614, 0xFFFFFFFF);      // SE_GENI_M_IRQ_EN (status works regardless)
++  TouchSeWr (0x258, 0);               // SE_GENI_DMA_MODE_EN
++  TouchSeWr (0x2004, 0);              // SE_DMA_IF_EN
++  TouchSeWr (0x2008, 0);              // SE_FIFO_IF_DISABLE
++  TouchSeWr (0xE18, 0);               // SE_GSI_EVENT_EN
++  TouchSeWr (0x268, 4);               // SE_SPI_WORD_LEN (8 bit)
++  TouchSeWr (0x260, 0x0007F8FE);      // TX packing cfg0
++  TouchSeWr (0x264, 0x000FFEFE);      // TX packing cfg1
++  TouchSeWr (0x284, 0x0007F8FE);      // RX packing cfg0
++  TouchSeWr (0x288, 0x000FFEFE);      // RX packing cfg1
++  TouchSeWr (0x25C, 0);               // SPI_TRANS_CFG
++  TouchSeWr (0x230, 0);               // CPOL
++  TouchSeWr (0x224, 0);               // CPHA
++  TouchSeWr (0x250, 0);               // DEMUX_SEL = CS0
++  TouchSeWr (0x24C, 0);               // DEMUX_OUTPUT_INV
++  TouchSeWr (0x22C, 0);               // LOOPBACK off
++
++  ZeroMem (Rx, sizeof (Rx));
++
++  // 1) Internal loopback: proves SE/FIFO/command path without any pin
++  Tx[0] = 0xA5; Tx[1] = 0x5A; Tx[2] = 0x3C; Tx[3] = 0xC3;
++  TouchSeWr (0x22C, 1);
++  Ok = TouchSpiXfer (Tx, 4, Rx, 4);
++  TouchSeWr (0x22C, 0);
++  Lb = (BOOLEAN)(Ok && (Rx[0] == 0xA5) && (Rx[1] == 0x5A));
++
++  Print (L"[DIAG-TCH] SE FWREV=0x%x IFDIS=%d | LOOPBACK %s (%02x %02x %02x %02x)\n",
++         FwRev, TouchSeRd (0x064) & 1, Lb ? L"OK" : L"FAIL", Rx[0], Rx[1], Rx[2], Rx[3]);
++
++  // 2) Chip ID: page 0x1FB104, 6 bytes at offset 0x04 (works before FW load)
++  Tx[0] = 0xFF;
++  Tx[1] = (UINT8)((0x1FB104 >> 15) & 0xFF);
++  Tx[2] = (UINT8)((0x1FB104 >> 7) & 0xFF);
++  TouchSpiXfer (Tx, 3, NULL, 0);
++
++  ZeroMem (Rx, sizeof (Rx));
++  Tx[0] = 0x04;
++  Ok = TouchSpiXfer (Tx, 7, Rx, 8);
++
++  Print (L"[DIAG-TCH] CHIPID %s: %02x %02x %02x %02x %02x %02x (expect 0e 00 04 32 65 03)\n",
++         Ok ? L"OK" : L"TIMEOUT", Rx[2], Rx[3], Rx[4], Rx[5], Rx[6], Rx[7]);
++}
++
++#endif // TOUCH_TEST_QUP
++
++VOID EFIAPI PlatformBootManagerBeforeConsole(VOID)
++{
++  InitQualcommUsbHardware();
++  InitTouchHardware();
++
++  //
++  // Register Non-Discoverable XHCI MMIO Device for Qualcomm SM8550 (0x0A600000, 1MB)
++  //
++  DEBUG((DEBUG_WARN, "[USB] Registering NonDiscoverable XHCI Device at 0x0A600000...\n"));
++  RegisterNonDiscoverableMmioDevice(
++      NonDiscoverableDeviceTypeXhci,
++      NonDiscoverableDeviceDmaTypeCoherent,
++      NULL,
++      NULL,
++      1,
++      0x0A600000,
++      0x00100000
++  );
++  //
++  // Signal EndOfDxe PI Event
++  //
++  EfiEventGroupSignal(&gEfiEndOfDxeEventGroupGuid);
++
++  //
++  // Dispatch deferred images after EndOfDxe event.
++  //
++  EfiBootManagerDispatchDeferredImages();
++
++  //
++  // Locate the PCI root bridges and make the PCI bus driver connect each,
++  // non-recursively. This will produce a number of child handles with PciIo on
++  // them.
++  //
++  FilterAndProcess(&gEfiPciRootBridgeIoProtocolGuid, NULL, Connect);
++
++  //
++  // Find all display class PCI devices (using the handles from the previous
++  // step), and connect them non-recursively. This should produce a number of
++  // child handles with GOPs on them.
++  //
++  FilterAndProcess(&gEfiPciIoProtocolGuid, IsPciDisplay, Connect);
++
++  //
++  // Now add the device path of all handles with GOP on them to ConOut and
++  // ErrOut.
++  //
++  FilterAndProcess(&gEfiGraphicsOutputProtocolGuid, NULL, AddOutput);
++
++  //
++  // Add the hardcoded short-form USB keyboard device path to ConIn.
++  //
++  EfiBootManagerUpdateConsoleVariable(
++      ConIn, (EFI_DEVICE_PATH_PROTOCOL *)&mUsbKeyboard, NULL);
++
++  EFI_HANDLE *              handles;
++  UINTN                     NoHandles;
++  EFI_DEVICE_PATH_PROTOCOL *devicehandle;
++  /*CHAR16 *devicepathtxt;*/
++  // EfiBootManagerUpdateConsoleVariable(ConIn,
++  //  (EFI_DEVICE_PATH_PROTOCOL*)&gQcomKeypadDeviceGuid, NULL);
++  gBS->LocateHandleBuffer(
++      ByProtocol, &gEfiSimpleTextInputExProtocolGuid, NULL, &NoHandles,
++      &handles);
++  devicehandle = DevicePathFromHandle(handles[1]);
++  EfiBootManagerUpdateConsoleVariable(
++      ConIn, devicehandle, NULL); /*
++            devicepathtxt = ConvertDevicePathToText(devicehandle,TRUE,TRUE);
++            DEBUG((DEBUG_ERROR,"There are %s handles\n",devicepathtxt));
++            ASSERT(0);*/
++
++  //
++  // Add the hardcoded serial console device path to ConIn, ConOut, ErrOut.
++  //
++  ASSERT(FixedPcdGet8(PcdDefaultTerminalType) == 4);
++  CopyGuid(&mSerialConsole.TermType.Guid, &gEfiTtyTermGuid);
++
++  EfiBootManagerUpdateConsoleVariable(
++      ConIn, (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
++  EfiBootManagerUpdateConsoleVariable(
++      ConOut, (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
++  EfiBootManagerUpdateConsoleVariable(
++      ErrOut, (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
++
++  //
++  // Register platform-specific boot options and keyboard shortcuts.
++  //
++  PlatformRegisterOptionsAndKeys();
++}
++
++STATIC
++VOID HandleCapsules(VOID)
++{
++  ESRT_MANAGEMENT_PROTOCOL *EsrtManagement;
++  EFI_PEI_HOB_POINTERS      HobPointer;
++  EFI_CAPSULE_HEADER *      CapsuleHeader;
++  BOOLEAN                   NeedReset;
++  EFI_STATUS                Status;
++
++  DEBUG((DEBUG_INFO, "%a: processing capsules ...\n", __FUNCTION__));
++
++  Status = gBS->LocateProtocol(
++      &gEsrtManagementProtocolGuid, NULL, (VOID **)&EsrtManagement);
++  if (!EFI_ERROR(Status)) {
++    EsrtManagement->SyncEsrtFmp();
++  }
++
++  //
++  // Find all capsule images from hob
++  //
++  HobPointer.Raw = GetHobList();
++  NeedReset      = FALSE;
++  while ((HobPointer.Raw =
++              GetNextHob(EFI_HOB_TYPE_UEFI_CAPSULE, HobPointer.Raw)) != NULL) {
++    CapsuleHeader = (VOID *)(UINTN)HobPointer.Capsule->BaseAddress;
++
++    Status = ProcessCapsuleImage(CapsuleHeader);
++    if (EFI_ERROR(Status)) {
++      DEBUG(
++          (DEBUG_ERROR, "%a: failed to process capsule %p - %r\n", __FUNCTION__,
++           CapsuleHeader, Status));
++      return;
++    }
++
++    NeedReset      = TRUE;
++    HobPointer.Raw = GET_NEXT_HOB(HobPointer);
++  }
++
++  if (NeedReset) {
++    DEBUG(
++        (DEBUG_WARN, "%a: capsule update successful, resetting ...\n",
++         __FUNCTION__));
++
++    gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
++    CpuDeadLoop();
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Touch diagnostics with PERSISTENT logging.
++//
++// A hard SError reset (XPU / NoC deny) leaves no on-screen trace and no crash
++// dump. So every step is flushed to \TOUCHLOG.TXT on the first writable FAT
++// volume (the Windows ESP) BEFORE the risky register access happens.
++// Whatever the last line of that file says is exactly where the SoC died.
++// ---------------------------------------------------------------------------
++
++STATIC
++VOID
++TouchLogRaw (
++  IN CONST CHAR8 *Line
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_HANDLE                      *Handles;
++  UINTN                            Count;
++  UINTN                            Index;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
++  EFI_FILE_PROTOCOL               *Root;
++  EFI_FILE_PROTOCOL               *File;
++  UINTN                            Len;
++
++  Handles = NULL;
++  Count   = 0;
++  Status  = gBS->LocateHandleBuffer (
++                   ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status) || (Handles == NULL)) {
++    return;
++  }
++
++  for (Index = 0; Index < Count; Index++) {
++    Status = gBS->HandleProtocol (
++                    Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++    Status = Fs->OpenVolume (Fs, &Root);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++
++    File   = NULL;
++    Status = Root->Open (
++                     Root, &File, L"\\TOUCHLOG.TXT",
++                     EFI_FILE_MODE_CREATE | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ, 0);
++    if (!EFI_ERROR (Status) && (File != NULL)) {
++      File->SetPosition (File, 0xFFFFFFFFFFFFFFFFULL);   // seek to end of file
++      Len = AsciiStrLen (Line);
++      File->Write (File, &Len, (VOID *)Line);
++      File->Close (File);                                // flush data + directory entry
++      Root->Close (Root);
++      break;
++    }
++    Root->Close (Root);
++  }
++
++  FreePool (Handles);
++}
++
++STATIC
++VOID
++TouchSay (
++  IN CONST CHAR8 *Fmt,
++  ...
++  )
++{
++  CHAR8   Buf[192];
++  VA_LIST Marker;
++  UINTN   Len;
++
++  VA_START (Marker, Fmt);
++  AsciiVSPrint (Buf, sizeof (Buf) - 3, Fmt, Marker);
++  VA_END (Marker);
++
++  Len = AsciiStrLen (Buf);
++  Buf[Len++] = '\r';
++  Buf[Len++] = '\n';
++  Buf[Len]   = 0;
++
++  Print (L"[TCH] %a", Buf);
++  TouchLogRaw (Buf);
++}
++
++// ---------------------------------------------------------------------------
++// v84: TLMM access through TrustZone (SCM) instead of direct MMIO.
++//
++// v83 proved that a plain `MmioRead32(0x0F018000)` on GPIO24 hangs/reboots the
++// box: that pin is part of the `tlmm-vm-gpio-list` handed to the trusted VM, so
++// non-secure accesses are trapped (no master VM is running to service them).
++// Every pin we need for touch (24, 25, 44..47) is in that list.
++//
++// Linux solves the same problem with qcom_scm_io_readl()/qcom_scm_io_writel():
++//   svc = QCOM_SCM_SVC_IO (0x05), cmd = IO_READ (0x01) / IO_WRITE (0x02)
++//   owner = ARM_SMCCC_OWNER_SIP (2), 64-bit fast call
++//   fn  = (1 << 30) | (2 << 24) | ((svc << 8) | cmd)
++//   read : a0 = phys addr               -> status in x0, value in x1
++//   write: a0 = phys addr, a1 = value   -> status in x0
++// TZ runs at EL3, so it is not subject to the non-secure trap.
++// ---------------------------------------------------------------------------
++#define SCM_FN_IO_READ   0x42000501ULL
++#define SCM_FN_IO_WRITE  0x42000502ULL
++
++STATIC
++UINT64
++TouchSmc (
++  IN  UINT64  Fn,
++  IN  UINT64  A0,
++  IN  UINT64  A1,
++  OUT UINT64 *R1
++  )
++{
++  register UINT64 X0 __asm__ ("x0") = Fn;
++  register UINT64 X1 __asm__ ("x1") = A0;
++  register UINT64 X2 __asm__ ("x2") = A1;
++
++  __asm__ __volatile__ (
++    "smc #0"
++    : "+r" (X0), "+r" (X1), "+r" (X2)
++    :
++    : "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
++      "x13", "x14", "x15", "x16", "x17", "memory");
++
++  if (R1 != NULL) {
++    *R1 = X1;
++  }
++  return X0;
++}
++
++STATIC
++UINT64
++TouchScmRead (
++  IN  UINT32  Addr,
++  OUT UINT32 *Val
++  )
++{
++  UINT64 R1 = 0;
++  UINT64 Ret;
++
++  Ret = TouchSmc (SCM_FN_IO_READ, (UINT64)Addr, 0, &R1);
++  if (Val != NULL) {
++    *Val = (UINT32)R1;
++  }
++  return Ret;
++}
++
++STATIC
++UINT64
++TouchScmWrite (
++  IN UINT32 Addr,
++  IN UINT32 Val
++  )
++{
++  return TouchSmc (SCM_FN_IO_WRITE, (UINT64)Addr, (UINT64)Val, NULL);
++}
++
++//
++// Set to 1 only when deliberately re-testing TLMM from UEFI.
++//
++// v83: direct read of GPIO24  -> SoC hang / watchdog reset
++// v84: SCM_IO_READ (TZ)      -> refused (0x80000001 / 0x00000001)
++//      direct read of GPIO60  -> hang again  => the WHOLE TLMM window is
++//      trapped for this VM, it is not a per-pin XPU rule.
++//
++// So UEFI must not touch TLMM at all, otherwise Windows never boots. The
++// remaining question ("can the Windows VM reach TLMM?") is answered by
++// ShengTouchDirect 1.0.0.18, which probes it under a crash-safe guard.
++//
++#define TOUCH_UEFI_TLMM_TEST   0
++
++//
++// ---------------------------------------------------------------------------
++// v87: Gunyah channel probe
++//
++// Root cause finally established (reverse engineered from gh_tlmm_vm_mem_access.ko
++// on a live TWRP): TLMM is a Gunyah "mem-access" resource. Its pins are NOT mapped
++// into any guest's stage-2 by default -- an access is not *denied*, the translation
++// simply does not exist. Android maps it in at boot by calling gh_rm_mem_share()
++// over the resource-manager msgq, which itself is driven by hypercalls
++//     hvc #0x6012..#0x6015   doorbell
++//     hvc #0x601B / #0x601C  msgq send / recv
++// and the RM message id for memory share is 0x51000013.
++//
++// To do the same from UEFI we must first answer two questions that a crash would
++// not tell us apart, so we answer them with a probe that touches no MMIO at all:
++//   1. Which exception level are we on? hvc is only legal from EL1. If UEFI runs
++//      at EL2 it cannot use this path at all and the design must change.
++//   2. Is the capid taken from the injected device tree still valid this boot?
++//      An invalid capid makes the hypercall return an error code, it does not
++//      hang, so this probe is safe.
++//
++//
++// ---------------------------------------------------------------------------
++// v88: send a real RM message over the Gunyah msgq
++//
++// Protocol recovered from gh_msgq.ko / gh_rm_drv.ko:
++//   msgq send : hvc #0x601B  x0=capid x1=buf x2=size x3=flags -> x0=status(0=ok)
++//   msgq recv : hvc #0x601C  x0=capid x1=buf x2=size            -> x0=status(0=ok)
++//   RPC header (8 bytes): [0]=0x21 [1]=type(0=REQ,1=RES,2=NOTIF)
++//                         [2..3]=seq [4..7]=msg_id
++//   msg ids : 0x51000010..0x5100001A, mem_share = 0x51000013
++//
++// This version sends mem_share with a zeroed payload on purpose: even if the
++// header layout is right, the RM will reject the arguments, so nothing in the
++// system state can be changed. It answers exactly one question -- can we put a
++// well-formed message into the queue and get a reply back?
++//
++#define GYH_HVC_DBL_READ_CLEAN  0x6013
++#define GYH_HVC_MSGQ_SEND       0x601B
++#define GYH_HVC_MSGQ_RECV       0x601C
++
++#define GYH_RM_MSG_MEM_SHARE    0x51000013
++#define GYH_MSG_MAX             0xF0
++
++STATIC
++UINT64
++GyhMsgqSend (
++  IN UINT64 CapId,
++  IN VOID   *Buf,
++  IN UINT64 Size,
++  IN UINT64 Flags
++  )
++{
++  register UINT64 X0 __asm__ ("x0") = CapId;
++  //
++  // NOTE: gunyah msgq send takes (capid, SIZE, BUF, flags) -- length before
++  // buffer, which is the opposite of recv. Passing them the other way round
++  // makes hyp read the buffer pointer as a length and return EINVAL.
++  //
++  register UINT64 X1 __asm__ ("x1") = Size;
++  register UINT64 X2 __asm__ ("x2") = (UINT64)(UINTN)Buf;
++  register UINT64 X3 __asm__ ("x3") = Flags;
++  register UINT64 X4 __asm__ ("x4") = 0;
++  register UINT64 X5 __asm__ ("x5") = 0;
++  register UINT64 X6 __asm__ ("x6") = 0;
++  register UINT64 X7 __asm__ ("x7") = 0;
++
++  //
++  // Two things MUST be preserved across hvc:
++  //  - x18: Gunyah does not honour the usual ABI for the platform register
++  //    (Linux wraps every gunyah hypercall with an explicit x18 save/restore).
++  //  - DAIF: if the interrupt mask comes back set, every interrupt-driven
++  //    input path dies at once -- SPMI volume keys AND the USB keyboard stop
++  //    working while the UEFI main loop keeps running. That is exactly the
++  //    symptom we hit, so we restore it explicitly rather than trusting hyp.
++  //
++  __asm__ __volatile__ ("mov x9, x18\n\t"
++                        "mrs x10, daif\n\t"
++                        "hvc #0x601b\n\t"
++                        "msr daif, x10\n\t"
++                        "mov x18, x9"
++                        : "+r" (X0)
++                        : "r" (X1), "r" (X2), "r" (X3),
++                          "r" (X4), "r" (X5), "r" (X6), "r" (X7)
++                        : "x9", "x10", "memory");
++  return X0;
++}
++
++STATIC
++UINT64
++GyhMsgqRecv (
++  IN  UINT64 CapId,
++  OUT VOID   *Buf,
++  IN  UINT64 Size,
++  OUT UINT64 *ActualSize
++  )
++{
++  volatile UINT64 Len = 0;
++
++  register UINT64 X0 __asm__ ("x0") = CapId;
++  register UINT64 X1 __asm__ ("x1") = (UINT64)(UINTN)Buf;
++  register UINT64 X2 __asm__ ("x2") = Size;
++  //
++  // x3 must point at a real u64: gh_msgq_recv rejects a NULL length pointer
++  // with EINVAL before it ever touches the queue.
++  //
++  register UINT64 X3 __asm__ ("x3") = (UINT64)(UINTN)&Len;
++  register UINT64 X4 __asm__ ("x4") = 0;
++
++  __asm__ __volatile__ ("mov x9, x18\n\t"
++                        "mrs x10, daif\n\t"
++                        "hvc #0x601c\n\t"
++                        "msr daif, x10\n\t"
++                        "mov x18, x9"
++                        : "+r" (X0)
++                        : "r" (X1), "r" (X2), "r" (X3), "r" (X4)
++                        : "x9", "x10", "memory");
++
++  if (ActualSize != NULL) {
++    *ActualSize = Len;
++  }
++  return X0;
++}
++
++//
++// ---------------------------------------------------------------------------
++// Device tree lookup for the Gunyah RM capability ids
++//
++// The capid is NOT stable across boots: hyp allocates a fresh object id every
++// time. Two consecutive boots gave
++//     reg = <6cce123ae209a897 6cce123ae209b414>   (this boot)
++//     reg = <a24286c1ab9b8021 ...>                (previous boot)
++// so hard-coding it can never work -- it is exactly why every send returned
++// EINVAL. We have to read it from the device tree each boot.
++//
++// sheng.dsc never defines PcdDeviceTreeStore, so GetFdt() (which resolves to
++// the PCD branch) is unusable here. Instead use the standard EFI configuration
++// table entry that the firmware publishes for the device tree.
++//
++#define SHENG_EFI_DEVICE_TREE_GUID \
++  { 0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 } }
++
++#define FDT_MAGIC        0xD00DFEEDu
++#define FDT_BEGIN_NODE   0x00000001u
++#define FDT_END_NODE     0x00000002u
++#define FDT_PROP         0x00000003u
++#define FDT_NOP          0x00000004u
++#define FDT_END          0x00000009u
++
++STATIC
++UINT32
++FdtBe32 (
++  IN CONST UINT8 *P
++  )
++{
++  return ((UINT32)P[0] << 24) | ((UINT32)P[1] << 16) |
++         ((UINT32)P[2] << 8)  |  (UINT32)P[3];
++}
++
++STATIC
++VOID *
++FdtFindInConfigTable (
++  OUT UINT32 *TotalSize
++  )
++{
++  EFI_GUID  FdtGuid = SHENG_EFI_DEVICE_TREE_GUID;
++  UINTN     i;
++  UINT8     *Blob;
++
++  for (i = 0; i < gST->NumberOfTableEntries; i++) {
++    if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &FdtGuid)) {
++      Blob = (UINT8 *)gST->ConfigurationTable[i].VendorTable;
++      if ((Blob != NULL) && (FdtBe32 (Blob) == FDT_MAGIC)) {
++        if (TotalSize != NULL) {
++          *TotalSize = FdtBe32 (Blob + 4);
++        }
++        return Blob;
++      }
++    }
++  }
++
++  return NULL;
++}
++
++STATIC
++BOOLEAN
++FdtBlobHasString (
++  IN CONST UINT8 *Blob,
++  IN UINT32       Size,
++  IN CONST CHAR8 *Needle
++  )
++{
++  UINTN  NeedleLen;
++  UINT32 i;
++
++  NeedleLen = AsciiStrLen (Needle);
++  if (NeedleLen == 0 || Size <= NeedleLen) {
++    return FALSE;
++  }
++
++  for (i = 0; i + NeedleLen <= Size; i++) {
++    if (CompareMem (Blob + i, Needle, NeedleLen) == 0) {
++      return TRUE;
++    }
++  }
++
++  return FALSE;
++}
++
++STATIC
++VOID *
++FdtScanMemory (
++  OUT UINT32 *TotalSize
++  );
++
++/**
++  Walk the FDT structure block and pull the two capids out of the node whose
++  name starts with "qcom,resource-manager-rpc". No libfdt dependency.
++**/
++STATIC
++BOOLEAN
++GyhFindRmCapids (
++  OUT UINT64 *CapA,
++  OUT UINT64 *CapB
++  )
++{
++  UINT8   *Fdt;
++  UINT32  TotalSize;
++  UINT32  OffStruct;
++  UINT32  OffStrings;
++  UINT8   *P;
++  UINT8   *End;
++  BOOLEAN InRmNode;
++
++  Fdt = FdtFindInConfigTable (&TotalSize);
++  if (Fdt == NULL) {
++    TouchSay ("GYH: no DT in config table, scanning DRAM...");
++    Fdt = FdtScanMemory (&TotalSize);
++  }
++  if (Fdt == NULL) {
++    TouchSay ("GYH: no FDT found anywhere, cannot resolve capid");
++    return FALSE;
++  }
++
++  OffStruct  = FdtBe32 (Fdt + 8);
++  OffStrings = FdtBe32 (Fdt + 12);
++  P          = Fdt + OffStruct;
++  End        = Fdt + TotalSize;
++  InRmNode   = FALSE;
++
++  while ((P + 4) <= End) {
++    UINT32 Token = FdtBe32 (P);
++    P += 4;
++
++    if (Token == FDT_BEGIN_NODE) {
++      CHAR8 *Name = (CHAR8 *)P;
++      UINTN  Len  = 0;
++
++      while (((UINT8 *)Name + Len) < End && Name[Len] != 0) {
++        Len++;
++      }
++      InRmNode = (Len >= 24) && (AsciiStrnCmp (Name, "qcom,resource-manager-rpc", 25) == 0);
++      P += Len + 1;
++      P  = (UINT8 *)(((UINTN)P + 3) & ~3u);
++
++    } else if (Token == FDT_END_NODE) {
++      InRmNode = FALSE;
++
++    } else if (Token == FDT_PROP) {
++      UINT32       PropLen = FdtBe32 (P);
++      UINT32       NameOff = FdtBe32 (P + 4);
++      CHAR8        *PropName;
++      UINT8        *Data;
++      UINT64       V0;
++      UINT64       V1;
++
++      P += 8;
++      Data     = P;
++      PropName = (CHAR8 *)(Fdt + OffStrings + NameOff);
++
++      if (InRmNode && (PropLen == 16) && (AsciiStrCmp (PropName, "reg") == 0)) {
++        V0 = ((UINT64)FdtBe32 (Data)     << 32) | FdtBe32 (Data + 4);
++        V1 = ((UINT64)FdtBe32 (Data + 8) << 32) | FdtBe32 (Data + 12);
++        *CapA = V0;
++        *CapB = V1;
++        TouchSay ("GYH: DT capid A=0x%lx B=0x%lx", V0, V1);
++        return TRUE;
++      }
++
++      P += PropLen;
++      P  = (UINT8 *)(((UINTN)P + 3) & ~3u);
++
++    } else if (Token == FDT_NOP) {
++      continue;
+ 
+-  //
+-  // Register Simple Init GUI APP
+-  //
+-  UINT16 OptionSimpleInit = PlatformRegisterFvBootOption(
+-      &gSimpleInitFileGuid, L"Simple Init", LOAD_OPTION_ACTIVE);
+-  Status = EfiBootManagerAddKeyOptionVariable(
+-      NULL, (UINT16)OptionSimpleInit, 0, &UP, NULL);
+-#else
+-  Status = EfiBootManagerAddKeyOptionVariable(
+-      NULL, (UINT16)BootOption.OptionNumber, 0, &UP, NULL);
+-#endif
+-  ASSERT(Status == EFI_SUCCESS || Status == EFI_ALREADY_STARTED);
++    } else if (Token == FDT_END) {
++      break;
++
++    } else {
++      // Unknown token: the blob is malformed, stop instead of walking garbage.
++      break;
++    }
++  }
++
++  TouchSay ("GYH: device tree present but RM node not found");
++  return FALSE;
+ }
+ 
+-//
+-// BDS Platform Functions
+-//
+ /**
+-  Do the platform init, can be customized by OEM/IBV
+-  Possible things that can be done in PlatformBootManagerBeforeConsole:
+-  > Update console variable: 1. include hot-plug devices;
+-  >                          2. Clear ConIn and add SOL for AMT
+-  > Register new Driver#### or Boot####
+-  > Register new Key####: e.g.: F12
+-  > Signal ReadyToLock event
+-  > Authentication action: 1. connect Auth devices;
+-  >                        2. Identify auto logon user.
++  Last resort: scan DRAM for the FDT magic.
++
++  sheng.dsc has no PcdDeviceTreeStore and the firmware does not publish the DT
++  through the configuration table either, so neither GetFdt() nor the standard
++  GUID lookup works here. ABL still leaves its copy in DRAM though (it loaded
++  the blob before handing control over), so walk the mapped System RAM range
++  looking for the header. Alignment is tried coarse-to-fine because bootloaders
++  normally place the blob on a large page boundary.
+ **/
+-VOID EFIAPI PlatformBootManagerBeforeConsole(VOID)
++STATIC
++VOID *
++FdtScanMemory (
++  OUT UINT32 *TotalSize
++  )
+ {
++  UINT64 Addr;
++  UINT32 Sz;
++  UINTN  i;
++  CHAR8  Line[64];
++
+   //
+-  // Signal EndOfDxe PI Event
++  // "XBL DT Log" is the only mapped region whose name mentions the device
++  // tree. XBL writes its DT loading trace there, which tells us whether a blob
++  // was loaded at all and where. Dump its printable content first.
+   //
+-  EfiEventGroupSignal(&gEfiEndOfDxeEventGroupGuid);
++  TouchSay ("GYH: XBL DT Log @0x81A00000:");
++  for (i = 0; i < 8; i++) {
++    UINTN j;
++    UINTN n = 0;
++    CONST UINT8 *P = (CONST UINT8 *)(UINTN)(0x81A00000ULL + i * 32);
++    for (j = 0; j < 32; j++) {
++      UINT8 c = P[j];
++      Line[n++] = (c >= 0x20 && c < 0x7F) ? (CHAR8)c : '.';
++    }
++    Line[n] = 0;
++    TouchSay ("  %04x: %a", (UINT32)(i * 32), Line);
++  }
+ 
+   //
+-  // Dispatch deferred images after EndOfDxe event.
++  // Only walk regions that have an AddMem entry, i.e. are actually mapped by
++  // UEFI. Touching anything else is an unrecoverable data abort.
+   //
+-  EfiBootManagerDispatchDeferredImages();
++  {
++    //
++    // SAFETY: only touch regions that have an AddMem entry in
++    // PlatformMemoryMapLib. v96 crashed by walking 0x81A40000-0x82800000 --
++    // reading past the end of XBL's 57 KB base tree at 0x81A04000 (ends at
++    // 0x81B21A7) lands in the reserved-but-unmapped hole that the memory map
++    // comments describe. A data abort here dumps CPU state and hangs, so the
++    // search stops at what is provably mapped.
++    //
++    // RAM Partition 3 (0x82800000-0x8A800000) is a real AddMem region and is
++    // where an ABL-loaded guest tree would live if one exists at all.
++    //
++    for (Addr = 0x82800000ULL; Addr < 0x8A800000ULL; Addr += 0x100) {
++      if (FdtBe32 ((UINT8 *)(UINTN)Addr) != FDT_MAGIC) {
++        continue;
++      }
++
++      Sz = FdtBe32 ((UINT8 *)(UINTN)Addr + 4);
++      if ((Sz < 0x1000) || (Sz > 0x400000)) {
++        continue;
++      }
++
++      if ((FdtBe32 ((UINT8 *)(UINTN)Addr + 20) < 16) ||
++          (FdtBe32 ((UINT8 *)(UINTN)Addr + 8) >= Sz)) {
++        continue;
++      }
++
++      //
++      // Only accept a blob that actually carries the RM node. XBL's base
++      // tree has no hypervisor nodes, so stopping at the first magic would
++      // just report "no RM node" and give up.
++      //
++      if (!FdtBlobHasString ((UINT8 *)(UINTN)Addr, Sz, "resource-manager-rpc")) {
++        TouchSay ("GYH: FDT 0x%lx (%x) has no RM node, skip", Addr, Sz);
++        continue;
++      }
++
++      *TotalSize = Sz;
++      TouchSay ("GYH: guest FDT at 0x%lx size 0x%x", Addr, Sz);
++      return (VOID *)(UINTN)Addr;
++    }
++  }
++
++  return NULL;
++}
++
++STATIC
++VOID
++GunyahRmProbe (
++  IN UINT64 CapA,
++  IN UINT64 CapB
++  )
++{
++  UINT8   *Req;
++  UINT8   *Rsp;
++  UINT64  Status;
++  UINT64  Got;
++  UINT64  CapTx;
++  BOOLEAN Sent;
++  UINT32  Try;
++
++  Req = AllocateZeroPool (GYH_MSG_MAX);
++  Rsp = AllocateZeroPool (GYH_MSG_MAX);
++  if ((Req == NULL) || (Rsp == NULL)) {
++    TouchSay ("GYH: out of memory for msgq buffers");
++    return;
++  }
+ 
+   //
+-  // Locate the PCI root bridges and make the PCI bus driver connect each,
+-  // non-recursively. This will produce a number of child handles with PciIo on
+-  // them.
++  // RPC header, 8 bytes. Layout verified against the receive path of
++  // gh_rm_drv (it reads type from bits[9:8] of the first u16, and msg_id
++  // from offset 4).
+   //
+-  FilterAndProcess(&gEfiPciRootBridgeIoProtocolGuid, NULL, Connect);
++  Req[0] = 0x21;   // constant byte, present in every request gh_rm_drv builds
++  Req[1] = 0x00;   // 0 = REQ (request); bit8..9 of the u16 at offset 0
++  *(UINT16 *)(Req + 2) = 0x0001;                    // seq
++  *(UINT32 *)(Req + 4) = GYH_RM_MSG_MEM_SHARE;      // msg_id
+ 
+   //
+-  // Find all display class PCI devices (using the handles from the previous
+-  // step), and connect them non-recursively. This should produce a number of
+-  // child handles with GOPs on them.
++  // msgq_send only validates the queue and the capid -- it never looks at the
++  // RPC payload. So a rejection here means the capid we picked is not the
++  // transmit side. Try both, whichever returns 0 is TX.
+   //
+-  FilterAndProcess(&gEfiPciIoProtocolGuid, IsPciDisplay, Connect);
++  Sent  = FALSE;
++  CapTx = 0;
+ 
+   //
+-  // Now add the device path of all handles with GOP on them to ConOut and
+-  // ErrOut.
++  // Drain any backlog first. gh_msgq_send reports BUSY when the queue is in a
++  // state it cannot accept into, and a leftover message from a previous boot
++  // is the cheapest explanation for it. Reading is harmless either way.
+   //
+-  FilterAndProcess(&gEfiGraphicsOutputProtocolGuid, NULL, AddOutput);
++  for (Try = 0; Try < 4; Try++) {
++    Got = 0;
++    Status = GyhMsgqRecv (CapA, Rsp, GYH_MSG_MAX, &Got);
++    TouchSay ("GYH: drain A[%d] ret=0x%lx len=0x%lx", Try, Status, Got);
++    if (Status != 0) {
++      break;
++    }
++    TouchSay ("GYH:   stale msg %02x %02x %02x %02x | %02x %02x %02x %02x",
++              Rsp[0], Rsp[1], Rsp[2], Rsp[3], Rsp[4], Rsp[5], Rsp[6], Rsp[7]);
++  }
++
++  TouchSay ("GYH: try send via capid A=0x%lx", CapA);
++  Status = GyhMsgqSend (CapA, Req, 8, 0);
++  TouchSay ("GYH:   A ret=0x%lx", Status);
++  if (Status == 0) {
++    CapTx = CapA;
++    Sent  = TRUE;
++  } else {
++    TouchSay ("GYH: try send via capid B=0x%lx", CapB);
++    Status = GyhMsgqSend (CapB, Req, 8, 0);
++    TouchSay ("GYH:   B ret=0x%lx", Status);
++    if (Status == 0) {
++      CapTx = CapB;
++      Sent  = TRUE;
++    }
++  }
++
++  if (!Sent) {
++    TouchSay ("GYH: both capids refused; msgq not tx-capable from this VM");
++    FreePool (Req);
++    FreePool (Rsp);
++    return;
++  }
++
++  TouchSay ("GYH: TX capid = 0x%lx, message accepted", CapTx);
+ 
+   //
+-  // Add the hardcoded short-form USB keyboard device path to ConIn.
++  // The reply comes back on the other side. Try both again for rx, whichever
++  // yields a message wins.
+   //
+-  EfiBootManagerUpdateConsoleVariable(
+-      ConIn, (EFI_DEVICE_PATH_PROTOCOL *)&mUsbKeyboard, NULL);
++  for (Try = 0; Try < 200; Try++) {
++    Got = 0;
++    Status = GyhMsgqRecv (CapA, Rsp, GYH_MSG_MAX, &Got);
++    if (Status == 0) {
++      TouchSay ("GYH: reply on A len=0x%lx type=%d msg=0x%x", Got,
++                (Rsp[1] & 0x03), *(UINT32 *)(Rsp + 4));
++      TouchSay ("GYH: rsp0..7  %02x %02x %02x %02x %02x %02x %02x %02x",
++                Rsp[0], Rsp[1], Rsp[2], Rsp[3], Rsp[4], Rsp[5], Rsp[6], Rsp[7]);
++      TouchSay ("GYH: rsp8..15 %02x %02x %02x %02x %02x %02x %02x %02x",
++                Rsp[8], Rsp[9], Rsp[10], Rsp[11], Rsp[12], Rsp[13], Rsp[14], Rsp[15]);
++      TouchSay ("GYH: *** RM ROUND TRIP OK ***");
++      break;
++    }
+ 
+-  EFI_HANDLE *              handles;
+-  UINTN                     NoHandles;
+-  EFI_DEVICE_PATH_PROTOCOL *devicehandle;
+-  /*CHAR16 *devicepathtxt;*/
+-  // EfiBootManagerUpdateConsoleVariable(ConIn,
+-  //  (EFI_DEVICE_PATH_PROTOCOL*)&gQcomKeypadDeviceGuid, NULL);
+-  gBS->LocateHandleBuffer(
+-      ByProtocol, &gEfiSimpleTextInputExProtocolGuid, NULL, &NoHandles,
+-      &handles);
+-  devicehandle = DevicePathFromHandle(handles[1]);
+-  EfiBootManagerUpdateConsoleVariable(
+-      ConIn, devicehandle, NULL); /*
+-            devicepathtxt = ConvertDevicePathToText(devicehandle,TRUE,TRUE);
+-            DEBUG((DEBUG_ERROR,"There are %s handles\n",devicepathtxt));
+-            ASSERT(0);*/
++    Got = 0;
++    Status = GyhMsgqRecv (CapB, Rsp, GYH_MSG_MAX, &Got);
++    if (Status == 0) {
++      TouchSay ("GYH: reply on B len=0x%lx type=%d msg=0x%x", Got,
++                (Rsp[1] & 0x03), *(UINT32 *)(Rsp + 4));
++      TouchSay ("GYH: rsp0..7  %02x %02x %02x %02x %02x %02x %02x %02x",
++                Rsp[0], Rsp[1], Rsp[2], Rsp[3], Rsp[4], Rsp[5], Rsp[6], Rsp[7]);
++      TouchSay ("GYH: rsp8..15 %02x %02x %02x %02x %02x %02x %02x %02x",
++                Rsp[8], Rsp[9], Rsp[10], Rsp[11], Rsp[12], Rsp[13], Rsp[14], Rsp[15]);
++      TouchSay ("GYH: *** RM ROUND TRIP OK ***");
++      break;
++    }
++
++    gBS->Stall (1000);   // 1 ms
++  }
++
++  if (Try == 200) {
++    TouchSay ("GYH: send accepted but no reply in 200ms");
++  }
++
++  FreePool (Req);
++  FreePool (Rsp);
++}
++
++STATIC
++VOID
++GunyahProbe (VOID)
++{
++  UINT64 El;
++  UINT64 Ret;
++  UINT64 CapTx;
++  UINT64 CapRx;
++
++  __asm__ __volatile__ ("mrs %0, CurrentEL" : "=r" (El));
++  TouchSay ("GYH: CurrentEL = 0x%lx (EL%d)", El, (UINT32)((El >> 2) & 3));
+ 
+   //
+-  // Add the hardcoded serial console device path to ConIn, ConOut, ErrOut.
++  // capid is allocated fresh by hyp on every boot, so it MUST come from the
++  // device tree. Values from a previous boot are worthless.
+   //
+-  ASSERT(FixedPcdGet8(PcdDefaultTerminalType) == 4);
+-  CopyGuid(&mSerialConsole.TermType.Guid, &gEfiTtyTermGuid);
++  CapTx = 0;
++  CapRx = 0;
++  if (!GyhFindRmCapids (&CapTx, &CapRx)) {
++    TouchSay ("GYH: capid unresolved, skipping all hypercalls");
++    if (gST->ConIn != NULL) {
++      gST->ConIn->Reset (gST->ConIn, FALSE);
++    }
++    InstallButtonConInHook ();
++    return;
++  }
+ 
+-  EfiBootManagerUpdateConsoleVariable(
+-      ConIn, (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
+-  EfiBootManagerUpdateConsoleVariable(
+-      ConOut, (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
+-  EfiBootManagerUpdateConsoleVariable(
+-      ErrOut, (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
++  if (((El >> 2) & 3) != 1) {
++    TouchSay ("GYH: not at EL1, hvc skipped (this decides the whole design)");
++    return;
++  }
+ 
+   //
+-  // Register platform-specific boot options and keyboard shortcuts.
++  // hvc #0x6013 = doorbell read-and-clean: read-only, safest of the four.
++  // x0 = capid, x1..x3 = 0, return in x0 (0 = ok, negative = -errno).
+   //
+-  PlatformRegisterOptionsAndKeys();
++  {
++    register UINT64 X0 __asm__ ("x0") = CapRx;
++    register UINT64 X1 __asm__ ("x1") = 0;
++    register UINT64 X2 __asm__ ("x2") = 0;
++    register UINT64 X3 __asm__ ("x3") = 0;
++
++    __asm__ __volatile__ ("mov x9, x18\n\t"
++                          "mrs x10, daif\n\t"
++                          "hvc #0x6013\n\t"
++                          "msr daif, x10\n\t"
++                          "mov x18, x9"
++                          : "+r" (X0)
++                          : "r" (X1), "r" (X2), "r" (X3)
++                          : "x9", "x10", "memory");
++    Ret = X0;
++  }
++
++  TouchSay ("GYH: dbl read_and_clean ret=0x%lx", Ret);
++  if ((INT64)Ret == 0) {
++    TouchSay ("GYH: HYPERCALL CHANNEL ALIVE - capid valid, we can reach RM");
++  } else {
++    TouchSay ("GYH: dbl returned 0x%lx (1=BUSY, 2=DENIED: BUSY means capid is fine)", Ret);
++  }
++
++  GunyahRmProbe (CapTx, CapRx);
++
++  //
++  // Re-arm the input path. The hypercalls above can leave the SPMI button
++  // poll timer and the USB keyboard stalled, which makes the Boot Menu
++  // impossible to navigate (only "continue boot" by timeout). Resetting the
++  // queue and re-installing the hook restores volume-key navigation.
++  //
++  if (gST->ConIn != NULL) {
++    gST->ConIn->Reset (gST->ConIn, FALSE);
++    if (gST->ConIn->WaitForKey != NULL) {
++      gBS->SignalEvent (gST->ConIn->WaitForKey);
++    }
++  }
++  InstallButtonConInHook ();
++  TouchSay ("GYH: input re-armed after hypercalls (vol keys should work)");
+ }
+ 
+ STATIC
+-VOID HandleCapsules(VOID)
++VOID
++TouchDiagAll (VOID)
+ {
+-  ESRT_MANAGEMENT_PROTOCOL *EsrtManagement;
+-  EFI_PEI_HOB_POINTERS      HobPointer;
+-  EFI_CAPSULE_HEADER *      CapsuleHeader;
+-  BOOLEAN                   NeedReset;
+-  EFI_STATUS                Status;
+-
+-  DEBUG((DEBUG_INFO, "%a: processing capsules ...\n", __FUNCTION__));
++  UINT32 V24;
++  UINT32 V60;
++  UINT32 V44;
++  UINT32 V45;
++  UINT32 V46;
++  UINT32 V47;
++  UINT64 Ret;
++  BOOLEAN ScmOk;
++
++#if !TOUCH_UEFI_TLMM_TEST
++  TouchSay ("======== v97: safe-range only scan (no unmapped holes) ========");
++  GunyahProbe ();
++  return;
++#endif
+ 
+-  Status = gBS->LocateProtocol(
+-      &gEsrtManagementProtocolGuid, NULL, (VOID **)&EsrtManagement);
+-  if (!EFI_ERROR(Status)) {
+-    EsrtManagement->SyncEsrtFmp();
+-  }
++  TouchSay ("======== v84 TOUCH DIAG: TLMM via SCM (TZ) ========");
++  TouchSay ("v83 hang proved direct TLMM access is trapped. Trying TZ path.");
++  gBS->Stall (500000);
+ 
+   //
+-  // Find all capsule images from hob
++  // S1: can TZ read a PROTECTED pin (GPIO24) on our behalf?
+   //
+-  HobPointer.Raw = GetHobList();
+-  NeedReset      = FALSE;
+-  while ((HobPointer.Raw =
+-              GetNextHob(EFI_HOB_TYPE_UEFI_CAPSULE, HobPointer.Raw)) != NULL) {
+-    CapsuleHeader = (VOID *)(UINTN)HobPointer.Capsule->BaseAddress;
++  TouchSay ("S1: SCM_IO_READ GPIO24 CFG 0x0F018000 (no direct MMIO)");
++  gBS->Stall (800000);
++  V24 = 0;
++  Ret = TouchScmRead (0x0F018000, &V24);
++  TouchSay ("S1: ret=0x%08x GPIO24 CFG=0x%08x", (UINT32)Ret, V24);
+ 
+-    Status = ProcessCapsuleImage(CapsuleHeader);
+-    if (EFI_ERROR(Status)) {
+-      DEBUG(
+-          (DEBUG_ERROR, "%a: failed to process capsule %p - %r\n", __FUNCTION__,
+-           CapsuleHeader, Status));
+-      return;
+-    }
++  //
++  // S2: same call on a pin that is NOT in tlmm-vm-gpio-list, for contrast.
++  //
++  V60 = 0;
++  Ret = TouchScmRead (0x0F03C000, &V60);
++  TouchSay ("S2: SCM_IO_READ GPIO60 ret=0x%08x val=0x%08x", (UINT32)Ret, V60);
+ 
+-    NeedReset      = TRUE;
+-    HobPointer.Raw = GET_NEXT_HOB(HobPointer);
+-  }
++  ScmOk = (BOOLEAN)((V24 != 0) || (V60 != 0));
+ 
+-  if (NeedReset) {
+-    DEBUG(
+-        (DEBUG_WARN, "%a: capsule update successful, resetting ...\n",
+-         __FUNCTION__));
++  if (ScmOk) {
++    //
++    // S3: prove WRITE works on a harmless pin first (GPIO25 = INT).
++    //
++    TouchSay ("S3: SCM_IO_WRITE GPIO25 CFG = 0x00000043");
++    gBS->Stall (500000);
++    Ret = TouchScmWrite (0x0F019000, 0x00000043);
++    V24 = 0;
++    TouchScmRead (0x0F019000, &V24);
++    TouchSay ("S3: wr_ret=0x%08x readback GPIO25=0x%08x", (UINT32)Ret, V24);
++
++    if (V24 == 0x00000043) {
++      //
++      // S4: the actual goal - mux GPIO44..47 to qup1_se4_l0..l3.
++      //
++      TouchSay ("S4: SCM_IO_WRITE mux GPIO44..47 -> qup1_se4");
++      gBS->Stall (500000);
++      TouchScmWrite (0x0F02C000, 0x00000085);   // MISO
++      TouchScmWrite (0x0F02D000, 0x00000085);   // MOSI
++      TouchScmWrite (0x0F02E000, 0x000000C5);   // CLK
++      TouchScmWrite (0x0F02F000, 0x00000085);   // CS
++
++      V44 = V45 = V46 = V47 = 0;
++      TouchScmRead (0x0F02C000, &V44);
++      TouchScmRead (0x0F02D000, &V45);
++      TouchScmRead (0x0F02E000, &V46);
++      TouchScmRead (0x0F02F000, &V47);
++      TouchSay ("S5: readback 44=0x%08x 45=0x%08x 46=0x%08x 47=0x%08x",
++                V44, V45, V46, V47);
+ 
+-    gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+-    CpuDeadLoop();
++      //
++      // S6: RST (GPIO24) as output driving HIGH (out of reset).
++      //
++      TouchScmWrite (0x0F018004, 0x00000002);   // out level = 1
++      TouchScmWrite (0x0F018000, 0x00000243);   // mux 0, pull-up, drv 2, OE
++      V24 = 0;
++      TouchScmRead (0x0F018000, &V24);
++      TouchSay ("S6: GPIO24 CFG=0x%08x", V24);
++
++      TouchSay ("======== v84 DONE: PINMUX ARMED VIA SCM ========");
++    } else {
++      TouchSay ("======== v84: SCM read OK but WRITE blocked ========");
++    }
++  } else {
++    //
++    // SCM refused. Fall back to the last open question: is the trap per-pin or
++    // for the whole TLMM block? GPIO60 is NOT in tlmm-vm-gpio-list.
++    // This is the last step on purpose - if it hangs, the screen keeps S1..S2.
++    //
++    TouchSay ("SCM denied (both ret=0). Testing if trap is per-pin or global.");
++    TouchSay ("S7: about to direct-READ GPIO60 CFG 0x0F03C000 (unprotected pin)");
++    gBS->Stall (1500000);
++    V60 = MmioRead32 (0x0F03C000);
++    TouchSay ("S7: PASS, GPIO60 CFG = 0x%08x -> trap is PER-PIN", V60);
++    TouchSay ("======== v84 DONE: TLMM usable, only listed pins trapped ========");
+   }
++
++#if TOUCH_TEST_QUP
++  TouchSpiSelfTest ();
++#endif
+ }
+ 
+ #define VERSION_STRING_PREFIX L"Tianocore/EDK2 firmware version "
+@@ -631,9 +2550,9 @@ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
+       Print(VERSION_STRING_PREFIX L"%s\n", PcdGetPtr(PcdFirmwareVersionString));
+     }
+ #ifdef ENABLE_SIMPLE_INIT
+-    Print(L"Press any side button for SimpleInitGUI");
++    Print(L"Press any side button for SimpleInitGUI\n");
+ #else
+-    Print(L"Press any side button for Boot Options");
++    Print(L"Press any side button for Boot Options\n");
+ #endif
+   }
+   else if (FirmwareVerLength > 0) {
+@@ -654,91 +2573,391 @@ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
+   }
+ 
+   //
+-  // Connect the rest of the devices.
++  // 1. Install Physical Buttons Hook
+   //
+-  EfiBootManagerConnectAll();
++  InstallButtonConInHook();
++  Print(L"[DIAG] Buttons SPMI hook installed (VolUp=Up, VolDown=Down, Power=Enter/Esc)\n");
++
++  //
++  // 2. Hardware UFS 4.0 Initialization (Wake LUN 0 and WLUN 0xD0)
++  //
++  UINT32 Ver = MmioRead32(HCI_BASE + 0x00);
++  UINT32 Hcs = MmioRead32(HCI_BASE + 0x30);
++  UINT32 Rsr = MmioRead32(HCI_BASE + 0x58);
++  UINT32 Ba  = MmioRead32(HCI_BASE + 0x50);
++  Print(L"[DIAG] UFS 4.0 VER: 0x%08x, HCS: 0x%08x, RSR: 0x%08x\n", Ver, Hcs, Rsr);
++
++  MmioWrite32(SMMU_BASE + 0xC00, 0x00000000); // S2CR[0] -> CB0
++
++  volatile UINT32 *Trd = (volatile UINT32 *)(UINTN)Ba;
++  UINT64 UcdAddr = (UINT64)Trd[4] | ((UINT64)Trd[5] << 32);
++
++  VOID *BounceBuf = NULL;
++  EFI_STATUS BounceStat = gBS->AllocatePages(AllocateAnyPages, EfiBootServicesData, 16, (EFI_PHYSICAL_ADDRESS *)&BounceBuf);
++
++  UINT64 TotalSectors = 0;
++  UINT32 SectorSize = 4096;
++
++  if (!EFI_ERROR(BounceStat) && UcdAddr != 0) {
++    // START STOP UNIT to WLUN 0xD0 (Active)
++    {
++      volatile UINT8 *Ucd = (volatile UINT8 *)(UINTN)UcdAddr;
++      ZeroMem((VOID *)Ucd, 512);
++      Ucd[0] = 0x01; Ucd[1] = 0x00; Ucd[2] = 0xD0; Ucd[3] = 0x01;
++      Ucd[16] = 0x1B; Ucd[20] = 0x11; // Active | Start
++      Trd[0] = 0x10000000; Trd[1] = 0; Trd[2] = 0x0F; Trd[3] = 0;
++      Trd[4] = (UINT32)UcdAddr; Trd[5] = (UINT32)(UcdAddr >> 32);
++      Trd[6] = 0x00080010; Trd[7] = 0x00180000;
++      WriteBackDataCacheRange((VOID *)Ucd, 512);
++      WriteBackDataCacheRange((VOID *)Trd, 32);
++      MemoryFence();
++      MmioWrite32(HCI_BASE + 0x60, 1);
++      MmioWrite32(HCI_BASE + 0x58, 1);
++      for (UINTN p = 0; p < 50000; p++) {
++        if ((MmioRead32(HCI_BASE + 0x58) & 1) == 0) break;
++        gBS->Stall(10);
++      }
++      InvalidateDataCacheRange((VOID *)Trd, 32);
++      InvalidateDataCacheRange((VOID *)Ucd, 512);
++      MemoryFence();
++    }
++
++    // START STOP UNIT to LUN 0 (sda)
++    {
++      volatile UINT8 *Ucd = (volatile UINT8 *)(UINTN)UcdAddr;
++      ZeroMem((VOID *)Ucd, 512);
++      Ucd[0] = 0x01; Ucd[1] = 0x00; Ucd[2] = 0x00; Ucd[3] = 0x01;
++      Ucd[16] = 0x1B; Ucd[20] = 0x01;
++      Trd[0] = 0x10000000; Trd[1] = 0; Trd[2] = 0x0F; Trd[3] = 0;
++      Trd[4] = (UINT32)UcdAddr; Trd[5] = (UINT32)(UcdAddr >> 32);
++      Trd[6] = 0x00080010; Trd[7] = 0x00180000;
++      WriteBackDataCacheRange((VOID *)Ucd, 512);
++      WriteBackDataCacheRange((VOID *)Trd, 32);
++      MemoryFence();
++      MmioWrite32(HCI_BASE + 0x60, 1);
++      MmioWrite32(HCI_BASE + 0x58, 1);
++      for (UINTN p = 0; p < 50000; p++) {
++        if ((MmioRead32(HCI_BASE + 0x58) & 1) == 0) break;
++        gBS->Stall(10);
++      }
++      InvalidateDataCacheRange((VOID *)Trd, 32);
++      InvalidateDataCacheRange((VOID *)Ucd, 512);
++      MemoryFence();
++    }
++
++    // READ CAPACITY 16
++    for (UINTN rc_try = 0; rc_try < 3; rc_try++) {
++      ZeroMem(BounceBuf, 4096);
++      volatile UINT8 *Ucd = (volatile UINT8 *)(UINTN)UcdAddr;
++      ZeroMem((VOID *)Ucd, 512);
++      Ucd[0] = 0x01; Ucd[1] = 0x40; Ucd[2] = 0x00; Ucd[3] = 0x01;
++      Ucd[12] = 0; Ucd[13] = 0; Ucd[14] = 0; Ucd[15] = 32;
++      Ucd[16] = 0x9E; Ucd[17] = 0x10;
++      Ucd[26] = 0; Ucd[27] = 0; Ucd[28] = 0; Ucd[29] = 32;
++
++      volatile UINT32 *Prdt = (volatile UINT32 *)(UINTN)(UcdAddr + 0x60);
++      Prdt[0] = (UINT32)(UINTN)BounceBuf;
++      Prdt[1] = (UINT32)((UINT64)(UINTN)BounceBuf >> 32);
++      Prdt[2] = 0; Prdt[3] = 32 - 1;
++
++      Trd[0] = 0x14000000; Trd[1] = 0; Trd[2] = 0x0F; Trd[3] = 0;
++      Trd[4] = (UINT32)UcdAddr; Trd[5] = (UINT32)(UcdAddr >> 32);
++      Trd[6] = 0x00080010; Trd[7] = 0x00180001;
++
++      WriteBackDataCacheRange((VOID *)Ucd, 512);
++      WriteBackDataCacheRange((VOID *)Trd, 32);
++      WriteBackDataCacheRange(BounceBuf, 4096);
++      MemoryFence();
++
++      MmioWrite32(HCI_BASE + 0x60, 1);
++      MmioWrite32(HCI_BASE + 0x58, 1);
++
++      BOOLEAN DbCleared = FALSE;
++      for (UINTN poll = 0; poll < 100000; poll++) {
++        if ((MmioRead32(HCI_BASE + 0x58) & 1) == 0) { DbCleared = TRUE; break; }
++        gBS->Stall(10);
++      }
++
++      InvalidateDataCacheRange((VOID *)Trd, 32);
++      InvalidateDataCacheRange((VOID *)Ucd, 512);
++      InvalidateDataCacheRange(BounceBuf, 4096);
++      MemoryFence();
++
++      UINT32 Ocs = Trd[2] & 0xFF;
++      volatile UINT8 *Resp = (volatile UINT8 *)(UINTN)(UcdAddr + 32);
++      if (DbCleared && Ocs == 0 && Resp[7] == 0) {
++        UINT8 *D = (UINT8 *)BounceBuf;
++        TotalSectors = ((UINT64)D[0]<<56)|((UINT64)D[1]<<48)|((UINT64)D[2]<<40)|((UINT64)D[3]<<32)|
++                       ((UINT64)D[4]<<24)|((UINT64)D[5]<<16)|((UINT64)D[6]<<8)|(UINT64)D[7];
++        SectorSize = ((UINT32)D[8]<<24)|((UINT32)D[9]<<16)|((UINT32)D[10]<<8)|(UINT32)D[11];
++        break;
++      }
++      gBS->Stall(5000);
++    }
++  }
++
++  if (TotalSectors == 0) {
++    TotalSectors = 0x07740000ULL;
++    SectorSize = 4096;
++  }
++
++  mUfsMedia.LastBlock = TotalSectors;
++  mUfsMedia.BlockSize = SectorSize;
++  mUfsUcdAddr = UcdAddr;
++  mUfsTrd = Trd;
++  mUfsBounceBuf = BounceBuf;
++
++  EFI_HANDLE UfsDiskHandle = NULL;
++  EFI_STATUS InstallStat = gBS->InstallMultipleProtocolInterfaces(
++                                  &UfsDiskHandle,
++                                  &gEfiDevicePathProtocolGuid,
++                                  &mUfsDevicePath,
++                                  &gEfiBlockIoProtocolGuid,
++                                  &mUfsBlockIo,
++                                  NULL
++                                  );
++  Print(L"[DIAG] UFS BlockIo: %r (Handle: 0x%lx)\n", InstallStat, (UINT64)(UINTN)UfsDiskHandle);
++
++  if (!EFI_ERROR(InstallStat)) {
++    EFI_STATUS ConnStat = gBS->ConnectController(UfsDiskHandle, NULL, NULL, TRUE);
++    Print(L"[DIAG] UFS Partition Connect: %r\n", ConnStat);
++  }
++
++    HandleCapsules();
+ 
+   //
+-  // On ARM, there is currently no reason to use the phased capsule
+-  // update approach where some capsules are dispatched before EndOfDxe
+-  // and some are dispatched after. So just handle all capsules here,
+-  // when the console is up and we can actually give the user some
+-  // feedback about what is going on.
++  // Configure SMMU (0x15000000) for DWC3 USB Controller (Stream IDs 0x40..0x43 -> Context Bank 0)
++  // CRITICAL DISCOVERY FROM LINUX KERNEL arm-smmu-qcom.c:
++  // Qualcomm firmware/hypervisor TRAPS writes of TYPE=BYPASS (0x00010000) to S2CR and replaces
++  // them with TYPE=FAULT (0x00020000)!
++  // To achieve 1:1 bypass on Qualcomm SM8550, transactions MUST point to Context Bank 0 (CB0)
++  // with TYPE=TRANS (0x00000000), which XBL pre-programmed with a 1:1 identity map of all DRAM!
+   //
+-  HandleCapsules();
++  UINT32 Idr0 = MmioRead32(SMMU_BASE + 0x20);
++  UINT32 Scr0 = MmioRead32(SMMU_BASE + 0x00);
++
++  // Set S2CR for Stream IDs 0x40..0x43 to CB0 (0x00000000)
++  for (UINTN sid = 0x40; sid <= 0x43; sid++) {
++    MmioWrite32(SMMU_BASE + 0xC00 + sid * 4, 0x00000000);
++  }
++
++  // Also scan all 105 SMR groups: if any matches 0x40..0x43, point its S2CR to CB0!
++  UINTN NumSmrGroups = Idr0 & 0xFF;
++  if (NumSmrGroups > 128) NumSmrGroups = 128;
++  INTN FoundUsbSmr = -1;
++  for (UINTN i = 0; i < NumSmrGroups; i++) {
++    UINT32 Smr = MmioRead32(SMMU_BASE + 0x800 + i * 4);
++    if ((Smr & BIT31) != 0) {
++      UINT32 Sid = Smr & 0x7FFF;
++      if (Sid >= 0x40 && Sid <= 0x43) {
++        FoundUsbSmr = (INTN)i;
++        MmioWrite32(SMMU_BASE + 0xC00 + i * 4, 0x00000000); // Point matched SMR to CB0!
++      }
++    }
++  }
++
++  Print(L"[DIAG-SMMU] IDR0: 0x%08x  sCR0: 0x%08x\n", Idr0, Scr0);
++  Print(L"[DIAG-SMMU] UFS S2CR[0]: 0x%08x | USB S2CR[0x40]: 0x%08x S2CR[0x41]: 0x%08x SMR_USB=%d\n",
++        MmioRead32(SMMU_BASE + 0xC00),
++        MmioRead32(SMMU_BASE + 0xC00 + 0x40 * 4),
++        MmioRead32(SMMU_BASE + 0xC00 + 0x41 * 4),
++        (INT32)FoundUsbSmr);
+ 
+   //
+-  // Enumerate all possible boot options.
++  // 3. Connect all controllers (UFS Partitions + USB xHCI / Devices)
+   //
++  Print(L"[DIAG] Connecting all devices and enumerating boot options...\n");
++  EfiBootManagerConnectAll();
++  Print(L"[DIAG] ConnectAll completed successfully!\n");
+   EfiBootManagerRefreshAllBootOption();
+ 
+   //
+-  // Register UEFI Shell
++  // 4. USB Subsystem Diagnostics directly printed on screen!
+   //
+-  PlatformRegisterFvBootOption(
+-      &gUefiShellFileGuid, L"UEFI Shell", LOAD_OPTION_ACTIVE);
++  {
++    UINT32 GdscCore   = MmioRead32(0x00139004);
++    UINT32 GdscPhy    = MmioRead32(0x00150018);
++    UINT32 SnpsId     = MmioRead32(0x0A60C120);
++    UINT32 ClkRcg     = MmioRead32(0x00139010);
++    UINT32 ClkCbcr    = MmioRead32(0x00139018);
++    UINT32 Qscratch   = MmioRead32(0x0A6F8808);
++    UINT32 HcsParams1 = MmioRead32(0x0A600004);
++    UINT32 MaxPorts   = (HcsParams1 >> 24) & 0xFF;
++    UINT32 XhciSts    = MmioRead32(0x0A600024);
++    UINT32 P1         = MmioRead32(0x0A600420);
++    UINT32 P2         = MmioRead32(0x0A600430);
++    UINT32 P3         = MmioRead32(0x0A600440);
++    UINT32 P4         = MmioRead32(0x0A600450);
++    UINT32 Gpio7Cfg   = MmioRead32(0x0F107000);
++    UINT32 Gpio7Io    = MmioRead32(0x0F107004);
++    UINT32 Gpio11Cfg  = MmioRead32(0x0F10B000);
++    UINT32 Gpio11Io   = MmioRead32(0x0F10B004);
++
++    INT32  EusbApid   = SpmiFindApid(0x07FD);
++    UINT8  RptrSt     = 0xFF;
++    UINT8  EnCtl1     = 0xFF;
++    if (EusbApid >= 0) {
++      SpmiReadByte(EusbApid, 0x08, &RptrSt);
++      SpmiReadByte(EusbApid, 0x46, &EnCtl1);
++    }
++
++    Print(L"[DIAG-USB] GDSC: 0x%08x/0x%08x  SNPS: 0x%08x\n", GdscCore, GdscPhy, SnpsId);
++    Print(L"[DIAG-USB] CLK: RCG=0x%08x CBCR=0x%08x  QSCR: 0x%08x\n", ClkRcg, ClkCbcr, Qscratch);
++    Print(L"[DIAG-USB] XHCI: MAX_P=%d STS=0x%08x P1=0x%08x P2=0x%08x\n", MaxPorts, XhciSts, P1, P2);
++    Print(L"[DIAG-USB] PORTSC3/4: P3=0x%08x P4=0x%08x\n", P3, P4);
++    UINT32 Eusb2Ctrl2 = MmioRead32(0x088E3000 + 0x64);
++    UINT32 Gusb2Cfg   = MmioRead32(0x0A60C200);
++    Print(L"[DIAG-USB] EUSB2PHY: 0x%08x GUSB2: 0x%08x G7=0x%x G11=0x%x ST=0x%02x\n",
++          Eusb2Ctrl2, Gusb2Cfg, Gpio7Cfg, Gpio11Cfg, RptrSt);
++
++    UINTN HcCount = 0;
++    EFI_HANDLE *HcHandles = NULL;
++    gBS->LocateHandleBuffer(ByProtocol, &gEfiUsb2HcProtocolGuid, NULL, &HcCount, &HcHandles);
++    Print(L"[DIAG-USB] Usb2Hc: %d  ", HcCount);
++
++    UINTN UsbIoCount = 0;
++    EFI_HANDLE *UsbIoHandles = NULL;
++    gBS->LocateHandleBuffer(ByProtocol, &gEfiUsbIoProtocolGuid, NULL, &UsbIoCount, &UsbIoHandles);
++    Print(L"UsbIo: %d  ", UsbIoCount);
++
++    UINTN KeypadCount = 0;
++    EFI_HANDLE *KeypadHandles = NULL;
++    gBS->LocateHandleBuffer(ByProtocol, &gEfiSimpleTextInputExProtocolGuid, NULL, &KeypadCount, &KeypadHandles);
++    Print(L"TextIn: %d  ", KeypadCount);
++
++    UINTN MouseCount = 0;
++    EFI_HANDLE *MouseHandles = NULL;
++    gBS->LocateHandleBuffer(ByProtocol, &gEfiSimplePointerProtocolGuid, NULL, &MouseCount, &MouseHandles);
++    Print(L"Pointer: %d\n", MouseCount);
++
++    //
++    // Novatek NT36532 touch bring-up + TLMM access ladder.
++    // Every step goes to the screen AND to \TOUCHLOG.TXT on the ESP, so a hard
++    // SError reset (no crash dump) still tells us which step killed the box.
++    //
++    TouchDiagAll ();
++  }
+ 
+-#ifdef ENABLE_LINUX_SIMPLE_MASS_STORAGE
+   //
+-  // Register Built-in Linux Kernel
++  // 5. Connect any USB Keyboard/Mouse into ConIn
+   //
+-  PlatformRegisterFvBootOption(
+-      &gLinuxSimpleMassStorageGuid, L"USB Attached SCSI (UAS) Storage", LOAD_OPTION_ACTIVE);
+-#endif
++  {
++    UINTN InputCount = 0;
++    EFI_HANDLE *InputHandles = NULL;
++    if (!EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiSimpleTextInputExProtocolGuid, NULL, &InputCount, &InputHandles))) {
++      for (UINTN i = 0; i < InputCount; i++) {
++        EFI_DEVICE_PATH_PROTOCOL *dp = DevicePathFromHandle(InputHandles[i]);
++        if (dp != NULL) {
++          EfiBootManagerUpdateConsoleVariable(ConIn, dp, NULL);
++        }
++      }
++    }
++  }
+ 
+-#ifdef AB_SLOTS_SUPPORT
+   //
+-  // Register Switch Slots App
++  // 6. Register Boot Options
+   //
+-  PlatformRegisterFvBootOption(
+-      &gSwitchSlotsAppFileGuid, L"Reboot to other slot", LOAD_OPTION_ACTIVE);
++#ifdef ENABLE_SIMPLE_INIT
++  PlatformRegisterFvBootOption(&gSimpleInitFileGuid, L"Simple Init", LOAD_OPTION_ACTIVE);
++#endif
++  PlatformRegisterFvBootOption(&gUefiShellFileGuid, L"UEFI Shell", LOAD_OPTION_ACTIVE);
++#ifdef ENABLE_LINUX_SIMPLE_MASS_STORAGE
++  PlatformRegisterFvBootOption(&gLinuxSimpleMassStorageGuid, L"USB Attached SCSI (UAS) Storage", LOAD_OPTION_ACTIVE);
+ #endif
++  PlatformRegisterFvBootOption(&gSwitchSlotsAppFileGuid, L"Reboot to other slot", LOAD_OPTION_ACTIVE);
++
++  //
++  // 7. Ensure Simple Init is BootOrder[0], Windows is BootOrder[1]
++  //
++  EnsureSimpleInitFirst();
++
++  //
++  // 8. Interactive Live USB Hardware Monitor (5s countdown or pause for live hotplug!)
++  //
++  Print(L"[DIAG] Diagnostic logs above. Entering menu in 3s (Press any button to PAUSE & LIVE MONITOR)...\n");
++  for (UINTN sec = 3; sec > 0; sec--) {
++    Print(L" %d...", sec);
++    for (UINTN ms = 0; ms < 1000; ms += 50) {
++      EFI_INPUT_KEY Key;
++      if (gST->ConIn->ReadKeyStroke(gST->ConIn, &Key) == EFI_SUCCESS) {
++        Print(L"\n[LIVE] PAUSED! Now PLUG / UNPLUG USB Hub to observe live hardware register response:\n");
++        Print(L"[LIVE] Press POWER button (Enter/Esc) when finished to proceed.\n");
++        UINTN LoopTick = 0;
++        BOOLEAN AlertPrinted = FALSE;
++        while (TRUE) {
++          UINT32 CurP1 = MmioRead32(0x0A600420);
++          UINT32 CurP2 = MmioRead32(0x0A600430);
++          UINT32 CurPhy = MmioRead32(0x088E3000 + 0x64);
++
++          UINTN CurUsbIo = 0;
++          EFI_HANDLE *CurUsbIoHandles = NULL;
++          gBS->LocateHandleBuffer(ByProtocol, &gEfiUsbIoProtocolGuid, NULL, &CurUsbIo, &CurUsbIoHandles);
++          if (CurUsbIoHandles != NULL) {
++            FreePool(CurUsbIoHandles);
++          }
++
++          UINTN CurPointer = 0;
++          EFI_HANDLE *CurMouseHandles = NULL;
++          gBS->LocateHandleBuffer(ByProtocol, &gEfiSimplePointerProtocolGuid, NULL, &CurPointer, &CurMouseHandles);
++          if (CurMouseHandles != NULL) {
++            FreePool(CurMouseHandles);
++          }
++
++          //
++          // NOTE: do NOT read TLMM (GPIO24/25) here.
++          // This loop runs whenever a key is pressed during the countdown, and
++          // `MmioRead32(0x0F019004)` used to kill the machine instantly
++          // (silent reset, no dump) - which is exactly what "press Enter and it
++          // reboots, let the countdown finish and it boots" looked like.
++          // The whole TLMM window is trapped for this VM; keep it out of here.
++          //
++          Print(L"\r[LIVE #%04d] P1=0x%08x Ptr=%d ",
++                (UINT32)(LoopTick++ % 10000), CurP1, (UINT32)(UINTN)CurPointer);
++
++          // If a device connects (CCS bit 0 jumps to 1 in P1 or P2)
++          BOOLEAN ConnectedNow = ((CurP1 | CurP2) & 1) != 0;
++          if (ConnectedNow && !AlertPrinted) {
++            AlertPrinted = TRUE;
++            Print(L"\n\n>>> [LIVE ALERT] HARDWARE CONNECT DETECTED! P1=0x%08x P2=0x%08x <<<\n",
++                  CurP1, CurP2);
++            Print(L"[LIVE] Auto-connecting USB controllers and devices...\n");
++            EfiBootManagerConnectAll();
++            Print(L"[LIVE] Auto-connect complete! Resuming live monitor...\n\n");
++          } else if (!ConnectedNow && AlertPrinted) {
++            AlertPrinted = FALSE;
++            Print(L"\n[LIVE] USB Device Disconnected.\n");
++          }
++
++          EFI_INPUT_KEY LiveKey;
++          if (gST->ConIn->ReadKeyStroke(gST->ConIn, &LiveKey) == EFI_SUCCESS) {
++            if (LiveKey.ScanCode == SCAN_ESC || LiveKey.UnicodeChar == CHAR_CARRIAGE_RETURN) {
++              Print(L"\n[LIVE] Resuming boot...\n");
++              goto CountdownDone;
++            }
++            // If user presses Volume Up/Down, trigger a re-scan of all USB devices!
++            if (LiveKey.ScanCode == SCAN_UP || LiveKey.ScanCode == SCAN_DOWN) {
++              Print(L"\n[LIVE] USB Re-scan requested...\n");
++              EfiBootManagerConnectAll();
++              Print(L"[LIVE] Re-scan complete.\n");
++            }
++          }
++          gBS->Stall(200000); // 200ms refresh
++        }
++      }
++      gBS->Stall(50000);
++    }
++  }
++CountdownDone:
++  Print(L"\n");
+ 
+   PlatformSetup();
+ }
+ 
+-/**
+-  This function is called each second during the boot manager waits the
+-  timeout.
+ 
+-  @param TimeoutRemain  The remaining timeout.
+-**/
+ VOID EFIAPI PlatformBootManagerWaitCallback(UINT16 TimeoutRemain)
+ {
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION Black;
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION White;
+-  UINT16                              Timeout;
+-  EFI_STATUS                          Status;
+-
+-  Timeout = PcdGet16(PcdPlatformBootTimeOut);
+-
+-  if (Timeout != 0 && TimeoutRemain <= 0) {
+-    gST->ConOut->ClearScreen(gST->ConOut);
+-    BootLogoEnableLogo ();
+-    return;
+-  }
+-
+-  Black.Raw = 0x00000000;
+-  White.Raw = 0x00FFFFFF;
+-
+-  Status = BootLogoUpdateProgress(
+-      White.Pixel, Black.Pixel,
+-#ifdef ENABLE_SIMPLE_INIT
+-      L"Press any side button for SimpleInitGUI",
+-#else
+-      L"Press any side button for Boot Options",
+-#endif
+-      White.Pixel, (Timeout - TimeoutRemain) * 100 / Timeout, 0);
+-  if (EFI_ERROR(Status)) {
+-    Print(L".");
+-  }
++  return;
+ }
+ 
+-/**
+-  The function is called when no boot option could be launched,
+-  including platform recovery options and options pointing to applications
+-  built into firmware volumes.
+ 
+-  If this function returns, BDS attempts to enter an infinite loop.
+-**/
+ VOID EFIAPI PlatformBootManagerUnableToBoot(VOID) { return; }
+diff --git a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+index e9b6eda..59b0262 100644
+--- a/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
++++ b/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+@@ -1,94 +1,102 @@
+-## @file
+-#  Implementation for PlatformBootManagerLib library class interfaces.
+-#
+-#  Copyright (C) 2015-2016, Red Hat, Inc.
+-#  Copyright (c) 2014, ARM Ltd. All rights reserved.<BR>
+-#  Copyright (c) 2007 - 2014, Intel Corporation. All rights reserved.<BR>
+-#  Copyright (c) 2016, Linaro Ltd. All rights reserved.<BR>
+-#
+-#  SPDX-License-Identifier: BSD-2-Clause-Patent
+-#
+-##
+-
+-[Defines]
+-  INF_VERSION                    = 0x00010005
+-  BASE_NAME                      = PlatformBootManagerLib
+-  FILE_GUID                      = 6FC7BC89-0B6F-EE12-E6F1-AA6890080905
+-  MODULE_TYPE                    = DXE_DRIVER
+-  VERSION_STRING                 = 1.1
+-  LIBRARY_CLASS                  = PlatformBootManagerLib|DXE_DRIVER
+-
+-#
+-# The following information is for reference only and not required by the build tools.
+-#
+-#  VALID_ARCHITECTURES           = ARM AARCH64
+-#
+-
+-[Sources]
+-  PlatformBm.c
+-  PlatformBm.h
+-
+-[Packages]
+-  EmbeddedPkg/EmbeddedPkg.dec
+-  MdeModulePkg/MdeModulePkg.dec
+-  MdePkg/MdePkg.dec
+-  ShellPkg/ShellPkg.dec
+-  Platform/RenegadePkg/RenegadePkg.dec
+-  SimpleInit.dec
+-
+-[LibraryClasses]
+-  BaseLib
+-  BaseMemoryLib
+-  BootLogoLib
+-  CapsuleLib
+-  DebugLib
+-  DevicePathLib
+-  DxeServicesLib
+-  HobLib
+-  MemoryAllocationLib
+-  MsPlatformDevicesLib
+-  PcdLib
+-  PrintLib
+-  UefiBootManagerLib
+-  UefiBootServicesTableLib
+-  UefiLib
+-  UefiRuntimeServicesTableLib
+-
+-[FeaturePcd]
+-  gEfiMdePkgTokenSpaceGuid.PcdUgaConsumeSupport
+-
+-[FixedPcd]
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
+-  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultBaudRate
+-  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultDataBits
+-  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultParity
+-  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultStopBits
+-  gEfiMdePkgTokenSpaceGuid.PcdDefaultTerminalType
+-
+-[Pcd]
+-  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
+-
+-[Guids]
+-  gEdkiiNonDiscoverableEhciDeviceGuid
+-  gEdkiiNonDiscoverableUhciDeviceGuid
+-  gEdkiiNonDiscoverableXhciDeviceGuid
+-  gEfiFileInfoGuid
+-  gEfiFileSystemInfoGuid
+-  gEfiFileSystemVolumeLabelInfoIdGuid
+-  gEfiEndOfDxeEventGroupGuid
+-  gEfiTtyTermGuid
+-  gUefiShellFileGuid
+-  gLinuxSimpleMassStorageGuid
+-  gSwitchSlotsAppFileGuid
+-  gSimpleInitFileGuid
+-
+-[Protocols]
+-  gEdkiiNonDiscoverableDeviceProtocolGuid
+-  gEfiDevicePathProtocolGuid
+-  gEfiGraphicsOutputProtocolGuid
+-  gEfiLoadedImageProtocolGuid
+-  gEfiPciRootBridgeIoProtocolGuid
+-  gEfiSimpleFileSystemProtocolGuid
+-  gEsrtManagementProtocolGuid
+-  gPlatformBootManagerProtocolGuid
++## @file
++#  Implementation for PlatformBootManagerLib library class interfaces.
++#
++#  Copyright (C) 2015-2016, Red Hat, Inc.
++#  Copyright (c) 2014, ARM Ltd. All rights reserved.<BR>
++#  Copyright (c) 2007 - 2014, Intel Corporation. All rights reserved.<BR>
++#  Copyright (c) 2016, Linaro Ltd. All rights reserved.<BR>
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++#
++##
++
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = PlatformBootManagerLib
++  FILE_GUID                      = 6FC7BC89-0B6F-EE12-E6F1-AA6890080905
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.1
++  LIBRARY_CLASS                  = PlatformBootManagerLib|DXE_DRIVER
++
++#
++# The following information is for reference only and not required by the build tools.
++#
++#  VALID_ARCHITECTURES           = ARM AARCH64
++#
++
++[Sources]
++  PlatformBm.c
++  PlatformBm.h
++
++[Packages]
++  EmbeddedPkg/EmbeddedPkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  MdePkg/MdePkg.dec
++  ShellPkg/ShellPkg.dec
++  Platform/RenegadePkg/RenegadePkg.dec
++  SimpleInit.dec
++
++[LibraryClasses]
++  CacheMaintenanceLib
++  IoLib
++  NonDiscoverableDeviceRegistrationLib
++  BaseLib
++  BaseMemoryLib
++  BootLogoLib
++  CapsuleLib
++  DebugLib
++  DevicePathLib
++  DxeServicesLib
++  HobLib
++  MemoryAllocationLib
++  MsPlatformDevicesLib
++  PcdLib
++  PrintLib
++  UefiBootManagerLib
++  UefiBootServicesTableLib
++  UefiLib
++  UefiRuntimeServicesTableLib
++
++[FeaturePcd]
++  gEfiMdePkgTokenSpaceGuid.PcdUgaConsumeSupport
++
++[FixedPcd]
++  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
++  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultBaudRate
++  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultDataBits
++  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultParity
++  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultStopBits
++  gEfiMdePkgTokenSpaceGuid.PcdDefaultTerminalType
++
++[Pcd]
++  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
++
++[Guids]
++  gEdkiiNonDiscoverableEhciDeviceGuid
++  gEdkiiNonDiscoverableUhciDeviceGuid
++  gEdkiiNonDiscoverableXhciDeviceGuid
++  gEfiFileInfoGuid
++  gEfiFileSystemInfoGuid
++  gEfiFileSystemVolumeLabelInfoIdGuid
++  gEfiEndOfDxeEventGroupGuid
++  gEfiTtyTermGuid
++  gUefiShellFileGuid
++  gLinuxSimpleMassStorageGuid
++  gSwitchSlotsAppFileGuid
++  gSimpleInitFileGuid
++
++[Protocols]
++  gEfiSimpleTextInputExProtocolGuid
++  gEfiSimplePointerProtocolGuid
++  gEfiUsbIoProtocolGuid
++  gEfiUsb2HcProtocolGuid
++  gEdkiiNonDiscoverableDeviceProtocolGuid
++  gEfiDevicePathProtocolGuid
++  gEfiGraphicsOutputProtocolGuid
++  gEfiLoadedImageProtocolGuid
++  gEfiPciRootBridgeIoProtocolGuid
++  gEfiBlockIoProtocolGuid
++  gEfiSimpleFileSystemProtocolGuid
++  gEsrtManagementProtocolGuid
++  gPlatformBootManagerProtocolGuid

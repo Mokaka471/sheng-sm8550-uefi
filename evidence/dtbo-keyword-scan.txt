@@ -1,0 +1,11 @@
+dtbo.img 关键字检索（57 个条目全部扫描）
+
+keyword                      entries containing it
+hypervisor                   0  
+resource-manager-rpc         0  
+gunyah-vm                    0  
+tlmm-vm-mem-access           0  
+tlmm-vm-gpio-list            0  
+qts,trusted-touch            56  0,1,2,3,4,5,6,7,8,9,10,11...
+goodix                       56  0,1,2,3,4,5,6,7,8,9,10,11...
+novatek                      3  47,48,49

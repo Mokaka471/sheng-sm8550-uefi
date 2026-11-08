@@ -1,0 +1,24 @@
+Gunyah hypercall 表（反汇编自设备上的 .ko，AArch64）
+扫描方法: 指令 & 0xFFE0001F == 0xD4000002 → hvc #imm16
+
+模块            imm16      用途
+gh_dbl.ko       0x6012     doorbell send
+gh_dbl.ko       0x6013     doorbell read-and-clean  (只读，最安全)
+gh_dbl.ko       0x6014     doorbell set mask
+gh_dbl.ko       0x6015     doorbell reset
+gh_msgq.ko      0x601B     msgq send   (capid, size, buf, flags)
+gh_msgq.ko      0x601C     msgq recv   (capid, buf, size, &len)
+gh_rm_drv.ko    --         无 hvc，RM 完全走 msgq
+gunyah.ko       0x6045 / 0x604E-0x6054 / 0x6063 / 0x6065   object / VM / memory 类
+
+RM 消息号基址 0x51000010；mem_share = 0x51000013（0x51000012 是 LEND 变体）
+
+msgq_send 返回码（跳转表 @ .rodata+0xf8, 基准 0x9a0）:
+  0        OK
+  1..9,11  -22  EINVAL   ← 参数错误时看到的就是这个
+  10       -12  ENOMEM
+  60       -1   EPERM
+
+调用约定注意事项:
+  - x18 必须手动保存/恢复（Gunyah 不遵守常规 ABI）
+  - DAIF 也要保存/恢复，否则中断输入会整体失效

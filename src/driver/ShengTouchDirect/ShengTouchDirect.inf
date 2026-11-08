@@ -1,0 +1,54 @@
+;
+; ShengTouchDirect.inf
+; Direct-MMIO Pure WDM HID Minidriver for Xiaomi Pad 6S Pro 12.4 (sheng)
+; Hardware: Novatek NT36523 on Qualcomm SM8550 QUPv3_1 SE4 Direct MMIO
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Provider_Name%
+DriverVer   = 11/07/2026,1.0.0.18
+CatalogFile = ShengTouchDirect.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Installation_Disk%,,,""
+
+[SourceDisksFiles]
+ShengTouchDirect.sys = 1,,
+
+[Manufacturer]
+%Manufacturer_Name% = Standard,NTARM64.10.0...22000,NTARM64
+
+[Standard.NTARM64.10.0...22000]
+%TchDriver_Device_Desc% = TchDriver_Device.NT, ACPI\NVTK3652
+
+[Standard.NTARM64]
+%TchDriver_Device_Desc% = TchDriver_Device.NT, ACPI\NVTK3652
+
+[TchDriver_Device.NT]
+CopyFiles = TchDriver_Device.NT.CopyFiles
+
+[TchDriver_Device.NT.CopyFiles]
+ShengTouchDirect.sys
+
+[TchDriver_Device.NT.Services]
+AddService = ShengTouchDirect, 0x00000002, TchDriver_Service_Inst
+
+[TchDriver_Service_Inst]
+DisplayName    = %TchDriver_Service_Desc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\ShengTouchDirect.sys
+
+[Strings]
+Provider_Name          = "Sheng SM8550 WoA Project"
+Manufacturer_Name      = "Novatek"
+Installation_Disk      = "Novatek Direct MMIO Touchscreen Installation Disk"
+TchDriver_Device_Desc  = "Novatek NT36523 Direct Touchscreen Controller (Pad 6S Pro)"
+TchDriver_Service_Desc = "Novatek Direct Touchscreen Driver Service"
