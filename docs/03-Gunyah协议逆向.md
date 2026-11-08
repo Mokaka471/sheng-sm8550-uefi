@@ -1,5 +1,13 @@
 # Gunyah hypercall 协议逆向
 
+> [!IMPORTANT]
+> **纠错（2026-11-08）**：本文的 hypercall / msgq / RM 协议细节是反汇编实测，**仍然有效**。
+> 但当时由它推出的结论「TLMM 被 Gunyah 划走、HLOS 无法访问」是**错的**——
+> 真实原因是基址写错（`0x0F000000` 不存在，应为 `0x0F100000`）。
+> 同一台机器上能跑通的 Linux 内核里连 Gunyah 都没有，TLMM 照样可读写。
+> 详见 [`01-TLMM基址与引脚复用.md`](01-TLMM基址与引脚复用.md)。
+
+
 > 全部内容来自对设备上 `gh_dbl.ko` / `gh_msgq.ko` / `gh_rm_drv.ko` / `gunyah.ko` 的反汇编，
 > 公开资料里基本查不到这些编号。对做 Gunyah 相关工作的其他人应该有用。
 
