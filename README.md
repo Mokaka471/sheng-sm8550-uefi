@@ -11,7 +11,7 @@
 
 最新可用且实机验证通过的 UEFI 引导镜像已发布在 GitHub Releases：
 
-- **下载页面**：[Release v0.1.0 (`boot-sheng-uefi-v0.1.0.img`)](https://github.com/507715209/sheng-sm8550-uefi/releases/tag/v0.1.0)
+- **下载页面**：[Release v0.1.0 (`boot-sheng-uefi-v0.1.0.img`)](https://github.com/Mokaka471/sheng-sm8550-uefi/releases/tag/v0.1.0)
 - **SHA256**：`d41ca4ceee68184cbfab4f2d9a3afb90c868cea0c7bf3303942504656105afb2`
 - **已验证特性**：
   - 8 核 SMP（含 `KernelErrataPatcher` 异构核心 `0x3E` / `ACTLR_EL1` / `AMCNTENSET0_EL0` / GICv3 IRM 补丁）
