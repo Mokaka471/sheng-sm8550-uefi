@@ -1,27 +1,21 @@
 # UEFI 与驱动改动说明
 
-> 本文记录本项目对 UEFI 与自研驱动做的实质修改，适用于 SM8550 平台的 WoA 移植参考。
+本文记录本项目对 UEFI 与自研驱动所做的核心修改，适用于 SM8550 平台的 Windows on ARM 移植参考。
 
 ---
 
-## 一、TLMM 基址与内存映射（重要，通用）
+## 一、TLMM 基址与内存映射
 
-### 正确配置
-
-SM8550 的 TLMM 基址为 **`0x0F100000`**（单一 4 MB 连续空间覆盖全部 214 个引脚），切勿沿用 SM8250 的三分块映射或误写成不存在的 `0x0F000000`（访问不存在的 MMIO 窗口会触发异步 SError 导致看门狗复位）。
-
-在 `Platform/Xiaomi/sm8550/Library/sheng/PlatformMemoryMapLib/PlatformMemoryMapLib.c` 中配置：
+SM8550 的 TLMM 基址为 `0x0F100000`，以 4 MB 连续空间覆盖全部 214 个引脚。在 `Platform/Xiaomi/sm8550/Library/sheng/PlatformMemoryMapLib/PlatformMemoryMapLib.c` 中配置如下：
 
 ```c
 /* SM8550 TLMM 在 0x0F100000，4 MB 覆盖全部 214 个引脚 */
 {"TLMM", 0x0F100000, 0x00400000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
 ```
 
-同时确保所有引脚读写均基于 `0x0F100000 + pin * 0x1000`，触控 SPI 引脚（GPIO44..47）mux 值为 `0x84`（`mux=1` → `qup1_se4`）。
+所有引脚读写均基于 `0x0F100000 + pin * 0x1000`，触控 SPI 引脚 GPIO44 至 GPIO47 的 `CFG` 配置值为 `0x84`，即将 `mux` 设为 1 并路由至 `qup1_se4`。
 
-### 常见坑点
-
-若只改代码里的物理地址而未同步更新 `PlatformMemoryMapLib.c` 的 MMU 映射，会直接触发 `Data abort: Translation Fault (FAR=0x47, ESR EC=0x25)`，**地址与内存映射必须同时保持一致**。
+若修改物理基址时未同步更新 `PlatformMemoryMapLib.c` 的 MMU 映射，将会触发 `Data abort: Translation Fault` 异常，物理地址与内存映射条目必须保持一致。
 
 ---
 

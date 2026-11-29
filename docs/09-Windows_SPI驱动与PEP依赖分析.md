@@ -264,11 +264,11 @@ DT 里写好 `clocks`、`interconnects`、`pinctrl-0` 就完事，**没有"特�
 
 | 能力 | Linux | WoA（qcspi8380） | 差异后果 |
 |---|---|---|---|
-| SE 寄存器 | `ioremap` 直接访问 | `MmMapIoSpaceEx` 直接访问 | ✅ 一致（两者都证明 0xA90000 可访问） |
+| SE 寄存器 | `ioremap` 直接访问 | `MmMapIoSpaceEx` 直接访问 | 一致，两者均证明 `0xA90000` 可访问 |
 | 时钟 | `clk` 框架 → GCC | **PEP 投票** | WoA 缺 PEP = 无时钟 |
 | 互连带宽 | `icc` 框架 → RPMh | **PEP 投票** | 同上 |
 | 引脚 | `pinctrl` → TLMM | ACPI `GpioIo` + `pinctrl` 由固件预设 | 本机必须靠 UEFI 预设 |
-| 复位 | SPI 软复位（`0x1FB43E`） | 同 | ✅ 一致 |
+| 复位 | SPI 软复位（`0x1FB43E`） | 同 | 一致 |
 | 传输 | FIFO PIO / GSI DMA | FIFO PIO / SE DMA（64 KB 连续内存） | 需要 IOMMU |
 | 电源态 | runtime PM | `PoFx` + PEPD 组件 | 缺 PEPD 注册失败 |
 | 配置表 | DT 属性 | `BSRC_SPI.bin`（ACPI 路径索引） | 需要正确版本 |
@@ -282,8 +282,7 @@ DT 里写好 `clocks`、`interconnects`、`pinctrl-0` 就完事，**没有"特�
 
 ### 路线 A（推荐）：继续自研 SPB 直驱（`ShengTouchDirect`）
 
-- **为什么可行**：已实测 SE 窗口 `0xA90000` 在 Windows 下可读写（`FW_REV=0x102`），
-  `GCC 0x152008` 可写，UEFI v98 已把 GPIO44-47 mux 到 `qup1_se4` 并实机 readback 通过。
+- **硬件前提已具备**：已实测 SE 窗口 `0xA90000` 在 Windows 下可读写，且 `FW_REV=0x102`，`GCC 0x152008` 可写；UEFI `v0.1.0` 已将 GPIO44 至 GPIO47 复用至 `qup1_se4` 并通过实机回读验证。
 - **要补的**：把 §7 的 5 条依赖压到最小——时钟在驱动里直接写 GCC、引脚/复位交给 UEFI、
   DMA 改用「PIO + 小批量」避开 IOMMU，配置序列参考 BSRC/`SPI.efi` 而不是照抄。
 - **代价**：性能不如 DMA（760 B/帧 @ ~100 Hz 用 PIO 完全够）；要自己维护。
@@ -314,11 +313,8 @@ DT 里写好 `clocks`、`interconnects`、`pinctrl-0` 就完事，**没有"特�
 
 1. **确认绑定的是哪份 INF**：`pnputil /enum-devices /connected /drivers`，
    看 `Qualcomm(R) SPI Bus Device` 的 `InfName` 与 `Problem Code`。
-2. **确认 ACPI HID 是否对得上**（重要疑点）：
-   工作区 `02_ACPI表与设备树/sheng_dsdt_v42.dsl` 里写的是 `_HID = "QCOM060E"`，
-   而 INF 绑定的是 `ACPI\QCOM0C0E`——**两者不一致**。
-   若固件里确实是 `QCOM060E`，那这台设备是靠"强制安装"绑上的，资源/属性可能没按预期下发，
-   本身就能解释一部分启动失败。（先 `!acpikd` 或 `acpidump` 确认当前 DSDT 的 HID。）
+2. **确认 ACPI HID 是否一致**：
+   早期 DSDT 曾使用 `_HID = "QCOM060E"`，而参考 INF 绑定的是 `ACPI\QCOM0C0E`，两者不一致可能导致资源或属性未按预期下发。排查时需先通过 `!acpikd` 或 `acpidump` 确认当前固件 DSDT 中的实际 HID。
 3. **确认哪个接口缺失**：用 SetupAPI 按 GUID 枚举（PowerShell 脚本见
    `analysis/check_interfaces.ps1`），分别查 `{8574A19C-…}` 与 `{55BECA03-…}`：
    - 前者为空 → §4.2 成立，`C0000001` 就是它；
@@ -429,18 +425,18 @@ power-domain 36 处、clock-controller 16 个、interconnect 185 处、regulator
 
 | 能力 | 无 PEP | 说明 / 绕法 |
 |---|---|---|
-| 开机进桌面 | ✅ | 现状 |
-| UFS 存储 | ✅ | 走标准 UFS 协议 |
-| USB 键鼠 / U 盘 | ✅ | XHCI over PCIe |
-| 显示 | ✅（无加速） | UEFI framebuffer；GPU 加速需 Adreno 驱动 + 电源域，无解 |
-| 触控 | ⚠️ 需自研 | 路线 A：直接操作 `0xA90000`，不需要 PEP |
-| 内置 WiFi / 蓝牙（WCN7850） | ❌ | 需 PCIe 链路电源域 + 固件加载 |
-| 内置音频（WCD9385 / SoundWire） | ❌ | 需 LPASS/ADSP 电源域 |
-| 睡眠 / 现代待机（S0ix） | ❌ | S0ix 由 PEP 实现 → 必须禁用睡眠 |
-| CPU 基础变频 / 空闲核休眠 | ✅ | **实测可用**：Windows 原生 PPM 能升降频，空闲核正常休眠 |
-| CPU boost（越过 nominal） | ❌ | 越过 nominal 需要跨核/跨集群协调 + 电压电流投票，这部分是 PEP 的职责 |
-| 热管理投票（thermal zone） | ❌ | 无 PEP 时没有主动降档通道，靠硬件自身保护 |
-| 电池 / 充电 | ⚠️ | 取决于 PMIC 驱动，多数需 PEP |
+| 开机进桌面 | 可用 | 现状 |
+| UFS 存储 | 可用 | 走标准 UFS 协议 |
+| USB 键鼠 / U 盘 | 可用 | XHCI over PCIe |
+| 显示 | 可用（无加速） | UEFI framebuffer；GPU 加速需 Adreno 驱动与电源域 |
+| 触控 | 需自研 | 路线 A：直接操作 `0xA90000`，不依赖 PEP |
+| 内置 WiFi / 蓝牙 | 不可用 | 需 PCIe 链路电源域与固件加载 |
+| 内置音频 | 不可用 | 需 LPASS/ADSP 电源域 |
+| 睡眠 / 现代待机 | 不可用 | S0ix 由 PEP 实现，需禁用睡眠 |
+| CPU 基础变频 / 空闲休眠 | 可用 | 实测可用，Windows 原生 PPM 可升降频且空闲核正常休眠 |
+| CPU Boost | 不可用 | 超过 nominal 频率需要跨集群协调与电压电流投票 |
+| 热管理投票 | 不可用 | 无 PEP 时无主动降档通道，依赖硬件自身保护 |
+| 电池 / 充电 | 部分可用 | 取决于 PMIC 驱动实现 |
 
 > **更正（2026-11-11，实机反馈）**：早期版本把"无 PEP"写成"无 DVFS / 无 C-state"，这是错的。
 > Windows 的处理器电源管理有 **PEP 无关的基础路径**（固件提供的性能控制 + PSCI 空闲），

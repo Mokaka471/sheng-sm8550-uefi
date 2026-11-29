@@ -80,13 +80,13 @@ adreno 3d00000.gpu: Direct firmware load for qcom/a740_sqe.fw failed with error 
 
 | 功能 | 状态 |
 | :--- | :--- |
-| 触控（Novatek NT36532） | ✅ `/dev/input/event*` 正常 |
-| 磁吸键盘 + 触控板 | ✅ |
-| 显示 + GPU 加速 | ✅ `card0` + `renderD128` |
-| WiFi（ath12k / WCN7850） | ✅ |
-| 蓝牙 | ✅ `QCA setup on UART is completed` |
-| 开机进桌面 | ✅ 约 18 秒，GDM 自动登录 |
-| 音频（WCD9385 + 6× CS35L43） | ✅ **扬声器与耳机播放已打通**（录音通路待完善） |
+| 触控 | 可用，`/dev/input/event*` 上报正常 |
+| 磁吸键盘与触控板 | 可用 |
+| 显示与 GPU 加速 | 可用，`card0` 与 `renderD128` 正常 |
+| WiFi | 可用 |
+| 蓝牙 | 可用，`QCA setup on UART is completed` |
+| 开机进桌面 | 可用，约 18 秒完成 GDM 自动登录 |
+| 音频 | 播放可用，扬声器与耳机输出正常，录音通路待完善 |
 
 ---
 

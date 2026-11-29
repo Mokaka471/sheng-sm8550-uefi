@@ -1,15 +1,6 @@
 # Gunyah hypercall 协议逆向
 
-> [!IMPORTANT]
-> **纠错（2026-11-08）**：本文的 hypercall / msgq / RM 协议细节是反汇编实测，**仍然有效**。
-> 但当时由它推出的结论「TLMM 被 Gunyah 划走、HLOS 无法访问」是**错的**——
-> 真实原因是基址写错（`0x0F000000` 不存在，应为 `0x0F100000`）。
-> 同一台机器上能跑通的 Linux 内核里连 Gunyah 都没有，TLMM 照样可读写。
-> 详见 [`01-TLMM基址与引脚复用.md`](01-TLMM基址与引脚复用.md)。
-
-
-> 全部内容来自对设备上 `gh_dbl.ko` / `gh_msgq.ko` / `gh_rm_drv.ko` / `gunyah.ko` 的反汇编，
-> 公开资料里基本查不到这些编号。对做 Gunyah 相关工作的其他人应该有用。
+本文整理自对设备原厂模块 `gh_dbl.ko`、`gh_msgq.ko`、`gh_rm_drv.ko` 与 `gunyah.ko` 的静态反汇编分析，记录 SM8550 平台 Gunyah Hypervisor 的调用编号、参数约定与资源管理器通信细节。
 
 ---
 
@@ -161,7 +152,7 @@ DT 节点（由 hyp 在 VM 启动时注入）：
    第二次  @6cce123ae209a897   reg = 6cce123a e209a897 | 6cce123a e209b414
    ```
    所以**不能硬编码**。
-2. 它只存在于**引导 Android kernel 时**生成的那棵 DT 里。UEFI 启动路径拿不到 → 本项目在此终止。
+2. 该节点仅存在于引导 Android 内核时由 Hypervisor 注入的设备树中，UEFI 阶段不会收到该节点。
 
 ---
 

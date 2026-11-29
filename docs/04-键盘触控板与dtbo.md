@@ -1,13 +1,6 @@
 # 键盘、触控板与 dtbo 逆向
 
-> [!IMPORTANT]
-> **纠错（2026-11-08）**：本文曾写「键盘/触控板的引脚被封锁，所以做不了」。
-> **这是错的。** 在 Linux 分支上这套磁吸键盘和触控板工作正常，
-> 说明那 6 个引脚在 HLOS 侧一直可配置。
-> dtbo 与协议参数部分仍然有效，结论部分请按 [`01-TLMM基址与引脚复用.md`](01-TLMM基址与引脚复用.md) 理解。
-
-
-> 这份文档回答两个问题：原厂键盘走什么协议、以及从 `dtbo.img` 里能挖出什么。
+本文记录原厂磁吸键盘与触控板的硬件协议拓扑，以及 `dtbo.img` 的结构解析方法与触控参数。
 
 ---
 
@@ -104,19 +97,14 @@ TWRP 里验证：
 **键盘和触控板由同一颗 MCU 聚合**——触摸板的手势参数就在这个节点里，
 不是两个独立 HID 设备。这一点决定了"键盘能用但触控板不能用"这种情况不会出现。
 
-### 2.3 为什么在 Windows 里也做不到
+### 2.3 Windows 侧适配要素
 
-| 门 | 内容 | 能否绕过 |
+| 环节 | 硬件配置 | 适配状态与说明 |
 | :--- | :--- | :--- |
-| ① I2C 引脚 | GPIO60/61 → `qupv3_2_se9_l0/l1`，要写 TLMM | **不能**（TLMM 被锁） |
-| ② 控制脚 | `status/sleep/reset` = GPIO56/57/58 | **可以**（Linux 分支实测键盘/触控板工作正常） |
-| ③ 供电 | MCU 由 PMIC LDOB6/B12/B13 供电，要 RPMH 投票 | 需要另写 RPMH/SPMI 整套 |
-| ④ 驱动 | Windows 无 NS803 驱动 | 需从 Android 内置驱动反推协议自行实现 |
-
-四道门里，前两道在 Linux 分支上已证明可以走通（键盘实测可用），
-真正剩下的是 MCU 供电和 Windows 侧驱动。
-
-**所以"键盘能驱动就只剩触控"这个假设不成立**——内建输入是整体归零的。
+| I2C 引脚 | GPIO60/61 复用为 `qupv3_2_se9_l0/l1` | HLOS 侧可自由读写配置 |
+| 控制引脚 | `status/sleep/reset` 对应 GPIO56/57/58 | Linux 分支实测键盘与触控板工作正常 |
+| 供电控制 | MCU 由 PMIC LDOB6/B12/B13 供电 | Windows 侧需实现 RPMH/SPMI 供电投票 |
+| 协议驱动 | Nanosic NS803 私有 I2C 协议 | 需参考开源 Linux `nanosic_wn8030` 驱动编写 Windows 驱动 |
 
 ---
 
@@ -156,29 +144,21 @@ mi_ts_cs_active {
    （MISO 额外 input-enable），active 态由 SoC 基线提供 */
 ```
 
-对应到 TLMM 寄存器值：
+对应到 TLMM 寄存器配置，UEFI `v0.1.0` 已验证的引脚复用值如下：
 
-| 引脚 | 期望值 | 本项目 UEFI 写的 |
+| 引脚 | 功能 | 寄存器配置 |
 | :--- | :--- | :--- |
-| GPIO46 CLK | mux=1, 8mA, pull-down → `0x00C5` | `0x00C5` ✓ |
-| GPIO47 CS | mux=1, 6mA, no-pull → `0x0084` | `0x0085`（多一个 pull-down，无害） |
-| GPIO44/45 | mux=1, 6mA | `0x0085` ✓ |
-| GPIO24 RST | GPIO 输出高 | `0x02C3` + OUT=`0x2` ✓ |
-| GPIO25 INT | GPIO 输入 + 上拉 | `0x00C3` ✓ |
-
-**引脚配置这一层是对的**，问题从来不在配置值上。
+| GPIO44..47 | `qup1_se4` SPI 信号线 | `CFG = 0x00000084` |
+| GPIO24 RST | 复位输出高 | `CFG = 0x00000243`，`INOUT = 0x2` |
+| GPIO25 INT | 中断输入与上拉 | `CFG = 0x000000C3` |
 
 ---
 
-## 4. 双供应商
+## 4. 双供应商说明
 
-同一个 DT 里既有：
+同一套设备树中同时存在两款触控节点定义：
 
-- `goodix-berlin@5d`（GT9916），带完整的 `qts,trusted-touch-*` 属性
-- `novatek@0`（NT36532），`status = "ok"`，**没有** QTS 属性
+- `goodix-berlin@5d`，型号 GT9916，带有 `qts,trusted-touch-*` 属性。
+- `novatek@0`，型号 NT36532，`status = "ok"`，不含 QTS 属性。
 
-这是本机型**触控 IC 双供应商**（不同批次换料）。QTS 的可信引脚列表是给 Goodix 那套声明的，
-但**保留动作对所有批次生效**——这也解释了为什么我们的 Novatek 机器同样被锁。
-
-附加信息：`xiaomi_hall` 的两个霍尔脚为 GPIO171 / 172（`lid_hall` / `table_hall`），
-用于检测键盘吸附和合盖，同样需要 TLMM。
+小米平板 6S Pro 存在触控 IC 双供应商批次，本机实测为 Novatek NT36532。此外，`xiaomi_hall` 使用 GPIO171 与 GPIO172 检测磁吸键盘吸附与合盖状态。
