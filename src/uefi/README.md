@@ -1,93 +1,93 @@
-# UEFI 改动补丁
+# UEFI 引导移植源码与补丁（`sheng` / SM8550）
 
-`PlatformBm.patch` 是 `Platform/RenegadePkg/Library/PlatformBootManagerLib/` 下
-`PlatformBm.c` 与 `PlatformBootManagerLib.inf` 的本地改动全集（约 3900 行）。
+本目录包含基于 [`edk2-porting/edk2-msm`](https://github.com/edk2-porting/edk2-msm)（基准 commit `e195262`）的小米平板 6S Pro 12.4（`sheng` / SM8550）UEFI 引导移植完整源码、平台内存映射、ACPI ASL/DSL 表及核心补丁。
 
-**2026-11-08 重新导出**，已包含触控引脚的正确配置。
+## 目录结构
 
-## 应用
-
-```bash
-git clone <edk2-msm 分支>
-cd edk2-msm
-git apply /path/to/PlatformBm.patch
 ```
+src/uefi/
+├── configs/devices/sheng.conf                          # 设备构建参数（SM8550 / Xiaomi / sheng）
+├── Platform/
+│   ├── Xiaomi/sm8550/
+│   │   ├── sheng.dsc                                   # 平台 DSC（含 N81A 3048x2032 显示与内存重定位）
+│   │   ├── sheng.fdf.inc                               # 设备 ACPI 表 FV 描述
+│   │   ├── Library/sheng/PlatformMemoryMapLib/         # 内存映射表（含 TLMM 0x0F100000 与 ADSP/SLPI 避让）
+│   │   └── AcpiTables/
+│   │       ├── DSDT.dsl                                # 精简 DSDT 源码（含 USB xHCI / SPI4 / TSC1）
+│   │       ├── SSDT-PEP0.asl                           # SM8550 最小 PEP0（带 _CID PNP0D80）
+│   │       └── SSDT-PEP0-stage1.asl                    # SM8550 最小 PEP0（无 _CID，阶段 1 验证）
+│   └── RenegadePkg/Drivers/KernelErrataPatcher/
+│       └── ShellCode.h                                 # NT 内核 Errata 绕过 ShellCode（含大小核 0x3E 等）
+├── Silicon/Qualcomm/sm8550/AcpiTables/                 # SM8550 核心 ACPI 表源码
+│   ├── APIC.dsl
+│   ├── FACP.dsl
+│   ├── GTDT.dsl
+│   └── PPTT.dsl
+└── patches/
+    ├── PlatformBm.patch                                # SPMI 按键 hook、IsOsLoader() 修复、DWC3/eUSB2 PHY、TLMM mux
+    ├── KernelErrataPatcher.patch                       # Winload / NTOSKRNL Errata 修补
+    └── sm8550-platform.patch                           # sm8550.fdf / Apriori.fdf.inc / QcomCommonDsc.inc 改动
+```
+
+> **版权排除说明**：本目录仅包含纯文本源码、配置与补丁，**不包含**编译生成的 `.aml`、设备树 `.dtb`、UEFI `FD`/`boot.img` 以及高通闭源 `Platform/EFI_Binaries/*.efi` 二进制文件。
 
 ---
 
-## 补丁里真正有用的部分
+## 核心改动要点
 
-### 1. 触控引脚 mux（核心，已实机验证）
+### 1. 平台内存映射（`PlatformMemoryMapLib.c`）
+- 避开 ADSP/SLPI 与各子系统保留区（`0x80000000 - 0xA3080000`），将 UEFI 堆与核心区域重定位至连续可用内存。
+- **TLMM 基址修正**：SM8550 TLMM 基址为 `0x0F100000`（`0x00400000` 4 MB 覆盖全部 214 脚），切勿误改为不存在的 `0x0F000000`。
 
-```c
-#define TLMM_BASE         0x0F100000          /* 注意：不是 0x0F000000 */
-#define GPIO_CFG(pin)     (TLMM_BASE + (pin) * 0x1000)
-#define GPIO_INOUT(pin)   (TLMM_BASE + (pin) * 0x1000 + 0x04)
+### 2. `PlatformBm.patch`（`PlatformBootManagerLib`）
+- **Boot Menu 按键修复**：通过 `IsOsLoader()` 按 DevicePath 区分 OS Loader 与固件内部菜单，避免进入图形 Boot Menu 后 `HookedStartImage` 提前拆掉 SPMI 按键轮询。
+- **USB 控制器与 eUSB2 PHY 初始化**：包含 DWC3 xHCI、GCC 时钟、QSCRATCH、PS5169 关断以及 SoC 内部 eUSB2 PHY（`0x088E3000`）唤醒序列，实测外接带独立 PD 供电的纯 USB 扩展坞可用。
+- **触控引脚 mux（v98 已实机验证）**：将 GPIO44..47 配为 `0x84`（`mux=1` -> `qup1_se4`），GPIO24 复位引脚拉高（`CFG=0x243`, `IO=0x2`）。
 
-/* GPIO44..47 -> qup1_se4 : mux=1, drv=2, 无上下拉 */
-MmioWrite32 (GPIO_CFG (44), 0x00000084);   /* MISO */
-MmioWrite32 (GPIO_CFG (45), 0x00000084);   /* MOSI */
-MmioWrite32 (GPIO_CFG (46), 0x00000084);   /* CLK  */
-MmioWrite32 (GPIO_CFG (47), 0x00000084);   /* CS   */
+> 注：`PlatformBm.patch` 同时保留了开发排错阶段的实验函数（如 `GunyahProbe` / `TouchSpiSelfTest` 中访问 `0xA92000` 页的部分）。若仅需稳定引导，请在编译前移除 `TouchDiagAll()` 中的实验性 SPI/Gunyah 探测调用。
 
-/* GPIO24 复位：输出，先拉低再拉高 */
-MmioWrite32 (GPIO_CFG (24),   0x00000243); /* gpio, pull-up, 2mA, OE */
-MmioWrite32 (GPIO_INOUT (24), 0x00000000);
-/* 15 ms */
-MmioWrite32 (GPIO_INOUT (24), 0x00000002); /* 输出高 = 出复位 */
-```
-
-实机输出（v98）：
-
-```
-[TCH] T3: readback 44=0x84 45=0x84 46=0x84 47=0x84
-[TCH] T4: GPIO24 CFG=0x243 IO=0x3
-```
-
-### 2. 按键修复（与触控无关，通用）
-
-`HookedStartImage` 原来对**任何** `StartImage` 都拆掉 SPMI 按键定时器并还原 ConIn，
-导致一进图形 Boot Menu 音量键/电源键全失效。改为用 `IsOsLoader()` 按 DevicePath 判断，
-只对真正的 OS loader 做清理。
-
-### 3. 内存映射修正（**不在补丁里**）
-
-`Platform/Xiaomi/sm8550/Library/` 在仓库里是未跟踪目录，无法生成 diff，需要手工改：
-
-```c
-/* SM8550 TLMM 在 0x0F100000，4 MB 覆盖全部 214 个引脚 */
-{"TLMM", 0x0F100000, 0x00400000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
-```
-
-> 原来的三分块写法（`TLMM_WEST 0x0F100000` / `SOUTH 0x0F500000` / `NORTH 0x0F900000`）
-> 是从 SM8250 抄的。WEST 那块地址恰好是对的，但**不要**把它改成 `0x0F000000`——
-> 那个地址在硬件上不存在，访问即总线中止。
+### 3. `KernelErrataPatcher.patch` + `ShellCode.h`
+- 新增对新版 Windows 11 ARM64（含 Germanium/Selenium 等）`OslArm64TransferToKernel` 偏移支持与 Cortex-A715/A710/X3 异构核 `0x3E` BugCheck 绕过。
 
 ---
 
-## 补丁里**不要用**的部分
+## 构建复现步骤
 
-这些是排错过程中留下的实验代码，已经证伪：
+1. **拉取基准仓库与子模块**：
+   ```bash
+   git clone https://github.com/edk2-porting/edk2-msm.git
+   cd edk2-msm
+   git checkout e195262
+   git submodule update --init --recursive
+   ```
 
-| 代码 | 问题 |
-| :--- | :--- |
-| `TouchSpiSelfTest()` 里对 `0x2004 / 0x2008` 的写 | `0xA92000` 页不存在 → `Data abort` |
-| `TouchSpiSelfTest()` 里的时钟强制使能 | 只开分支不配源频 → QUP 总线挂死 → 看门狗复位 |
-| `GunyahProbe()` / `TouchScmRead/Write()` | 基于错误地址的探测，结论已作废 |
+2. **覆盖平台文件并打补丁**：
+   ```bash
+   cp -r /path/to/sheng-sm8550-uefi/src/uefi/configs/* configs/
+   cp -r /path/to/sheng-sm8550-uefi/src/uefi/Platform/* Platform/
+   cp -r /path/to/sheng-sm8550-uefi/src/uefi/Silicon/* Silicon/
 
-如果只想要一个稳定的「配好引脚就交给 Windows」的 UEFI，
-把 `TouchDiagAll()` 里 SPI 段和 Gunyah 段删掉即可（v98 就是这样）。
+   git apply /path/to/sheng-sm8550-uefi/src/uefi/patches/PlatformBm.patch
+   git apply /path/to/sheng-sm8550-uefi/src/uefi/patches/KernelErrataPatcher.patch
+   git apply /path/to/sheng-sm8550-uefi/src/uefi/patches/sm8550-platform.patch
+   ```
 
----
+3. **准备设备闭源依赖（需自行从设备或上游 `edk2-msm-binary` 获取）**：
+   - 将 SM8550 / `sheng` 所需的闭源 UEFI DXE 放入 `Platform/EFI_Binaries/`。
+   - 将设备 DTB 放入 `Platform/Xiaomi/sm8550/FdtBlob_compat/sheng.dtb`。
 
-## 编译
+4. **编译 ACPI 表（`.dsl` / `.asl` -> `.aml`）**：
+   ```bash
+   cd Platform/Xiaomi/sm8550/AcpiTables
+   iasl -tc DSDT.dsl
+   iasl -tc SSDT-PEP0.asl
+   cd ../../../../Silicon/Qualcomm/sm8550/AcpiTables
+   for f in APIC.dsl FACP.dsl GTDT.dsl PPTT.dsl; do iasl -tc "$f"; done
+   ```
 
-```bash
-./build.sh --device sheng --toolchain GCC5 --skip-rootfs-gen
-```
-
-产物校验技巧：**FD 是压缩的，`grep` 字符串搜不到**，要查
-`workspace/Build/sheng/RELEASE_GCC5/AARCH64/BdsDxe.efi`。
-
-另外，`-Werror` 下如果删掉了某函数的调用点，记得给它加
-`__attribute__ ((unused))`，否则会因 `unused-function` 编译失败。
+5. **编译 UEFI `boot.img`**：
+   ```bash
+   cd /path/to/edk2-msm
+   ./build.sh --device sheng --toolchain GCC5 --skip-rootfs-gen
+   ```
+   > 提示：`FD` 经过 LZMA 压缩，校验字符串请直接检查 `workspace/Build/sheng/RELEASE_GCC5/AARCH64/BdsDxe.efi`。

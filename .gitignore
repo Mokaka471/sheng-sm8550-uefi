@@ -1,36 +1,59 @@
-# 编译产物
-*.sys
-*.cat
-*.obj
-*.lib
-*.pdb
-*.iobj
-*.ipdb
-*.tlog
-ARM64/
-x64/
-Release/
-Debug/
-*.vcxproj.user
-
-# 固件与镜像（体积大且涉及厂商版权，不入库）
+# Compiled firmware, images, and ACPI binaries
 *.img
-*.mbn
-*.bin
-*.elf
+*.fd
+*.fv
+*.efi
+*.depex
+*.aml
+*.hex
 *.dtb
 *.dtbo
-*.hive
-SYSTEM
-*.efi
-*.fd
+*.mbn
+*.bin
 
-# 大体积 dump
-dump.dts
-dmesg.txt
-
-# 签名材料
-*.pfx
-*.pvk
-*.snk
+# Windows drivers, certificates, symbols, and PE binaries
+*.sys
+*.cat
 *.cer
+*.pfx
+*.p7b
+*.dll
+*.exe
+*.pdb
+*.obj
+*.tmh
+*.tlog
+*.iobj
+*.ipdb
+*.recipe
+*.lib
+*.exp
+
+# System images, dumps, logs, and registry hives
+*.iso
+*.wim
+*.esd
+*.tar
+*.zip
+*.7z
+*.dmp
+*.etl
+*.log
+*.LOG1
+*.LOG2
+*.regtrans-ms
+*.blf
+
+# Backup / editor / build artifacts
+*.bak
+*.bak_*
+*.fix_backup
+*.orig
+*.rej
+Build/
+build/
+x64/
+ARM64/
+.vs/
+__pycache__/
+*.pyc

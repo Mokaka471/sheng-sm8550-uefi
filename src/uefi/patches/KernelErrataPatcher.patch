@@ -1,0 +1,562 @@
+diff --git a/Platform/RenegadePkg/Drivers/KernelErrataPatcher/KernelErrataPatcher.c b/Platform/RenegadePkg/Drivers/KernelErrataPatcher/KernelErrataPatcher.c
+index ad721bf..b0b6830 100755
+--- a/Platform/RenegadePkg/Drivers/KernelErrataPatcher/KernelErrataPatcher.c
++++ b/Platform/RenegadePkg/Drivers/KernelErrataPatcher/KernelErrataPatcher.c
+@@ -1,18 +1,20 @@
+ /** @file
+ 
+   Patches NTOSKRNL to not cause a SError when reading/writing ACTLR_EL1
++  Patches NTOSKRNL to not cause a SError when reading/writing AMCNTENSET0_EL0
+   Patches NTOSKRNL to not cause a bugcheck when attempting to use
+   PSCI_MEMPROTECT Due to an issue in QHEE
++  Patches NTOSKRNL to work around Qualcomm GICv3 missing IRM broadcast support errata
+ 
+   Based on https://github.com/SamuelTulach/rainbow
+-
+   Copyright (c) 2021 Samuel Tulach
+-  Copyright (c) 2022 DuoWoA authors
++  Copyright (c) 2022-2024 DuoWoA authors
+ 
+   SPDX-License-Identifier: MIT
+ 
+ **/
+ #include "KernelErrataPatcher.h"
++#include "ShellCode.h"
+ 
+ #define SILENT 1
+ 
+@@ -30,10 +32,170 @@ STATIC EFI_EXIT_BOOT_SERVICES EfiExitBootServices  = NULL;
+ #define ContextPrint(x, ...)
+ #endif
+ 
++#define NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET 0x400
++#define NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_GERMANIUM 0x480
++#define NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_SELENIUM 0x850
++#define NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_BROMINE 0x8D0
++#define NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_KRYPTON 0xC60
++#define NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_RUBIDIUM 0xDD0
++#define NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_NDA0 0xE80
++
++#define IMAGE_DOS_SIGNATURE 0x5A4D
++#define IMAGE_NT_SIGNATURE 0x00004550
++
++STATIC UINT8 OslArm64TransferToKernelShellCode[] = {
++    // ACTLR_EL1
++    ACTLR_EL1_UNIMPLEMENTED_PATCH,
++
++    // AMCNTENSET0_EL0
++    AMCNTENSET0_EL0_UNIMPLEMENTED_PATCH,
++
++    // IRM (x10 variant)
++    GIC_V3_WITHOUT_IRM_FLAG_SUPPORT_PATCH,
++
++    // Heterogeneous 0x3E BugCheck Errata Bypass (Cortex-A715 / A710 / X3)
++    HETEROGENEOUS_0X3E_BUGCHECK_PATCH,
++};
++
++STATIC
++EFI_PHYSICAL_ADDRESS
++LocateWinloadBase(EFI_PHYSICAL_ADDRESS base, UINTN *size)
++{
++  if (base & (EFI_PAGE_SIZE - 1)) {
++    base &= ~(EFI_PAGE_SIZE - 1);
++    base += EFI_PAGE_SIZE;
++  }
++
++  do {
++    if (base < 0x80000000) {
++      return 0;
++    }
++
++    if (*(UINT16 *)base == IMAGE_DOS_SIGNATURE) {
++      UINT32               newBaseOffset = *(UINT32 *)(base + 0x3C);
++      EFI_PHYSICAL_ADDRESS newBase       = base + newBaseOffset;
++
++      if (*(UINT16 *)newBase == IMAGE_NT_SIGNATURE) {
++        *size = *(UINT32 *)(newBase + 0x110);
++        if (*size & (EFI_PAGE_SIZE - 1)) {
++          *size &= ~(EFI_PAGE_SIZE - 1);
++          *size += EFI_PAGE_SIZE;
++        }
++        break;
++      }
++    }
++
++    base -= EFI_PAGE_SIZE;
++  } while (TRUE);
++
++  return base;
++}
++
++STATIC
++VOID
++InjectCodeIntoOsLoaderArm64TransferToKernel(
++    EFI_PHYSICAL_ADDRESS NewOslArm64TransferToKernelAddr,
++    EFI_PHYSICAL_ADDRESS current)
++{
++  *(UINT32 *)current = ARM64_BRANCH_LOCATION_INSTRUCTION(
++      current, NewOslArm64TransferToKernelAddr);
++
++  CopyMemory(
++      NewOslArm64TransferToKernelAddr,
++      (EFI_PHYSICAL_ADDRESS)OslArm64TransferToKernelShellCode,
++      sizeof(OslArm64TransferToKernelShellCode));
++}
++
++STATIC
++BOOLEAN
++FindAndInjectIntoOsLoaderArm64TransferToKernel(
++    EFI_PHYSICAL_ADDRESS winloadBase, UINT32 BaseOffset,
++    UINT32 InstructionPatternMatch)
++{
++  EFI_PHYSICAL_ADDRESS OslArm64TransferToKernelAddr =
++      winloadBase + 0xC00 + BaseOffset;
++  EFI_PHYSICAL_ADDRESS NewOslArm64TransferToKernelAddr =
++      OslArm64TransferToKernelAddr - sizeof(OslArm64TransferToKernelShellCode);
++
++  for (EFI_PHYSICAL_ADDRESS current = OslArm64TransferToKernelAddr;
++       current < OslArm64TransferToKernelAddr + 0x300000;
++       current += sizeof(UINT32)) {
++
++    if (ARM64_BRANCH_LOCATION_INSTRUCTION(
++            current, OslArm64TransferToKernelAddr) == *(UINT32 *)current &&
++        *(UINT32 *)(current + sizeof(UINT32)) == InstructionPatternMatch) {
++      InjectCodeIntoOsLoaderArm64TransferToKernel(
++          NewOslArm64TransferToKernelAddr, current);
++      return TRUE;
++    }
++  }
++
++  return FALSE;
++}
++
++STATIC
++VOID
++OslInterceptMain(IN EFI_PHYSICAL_ADDRESS fwpKernelSetupPhase1)
++{
++  UINTN                tempSize = 0x300000;
++  EFI_PHYSICAL_ADDRESS winloadBase =
++      LocateWinloadBase(fwpKernelSetupPhase1, &tempSize);
++
++  if (winloadBase == 0) {
++    return;
++  }
++
++  BOOLEAN InjectedShellCode = FindAndInjectIntoOsLoaderArm64TransferToKernel(
++      winloadBase,
++      NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_NDA0,
++      0x52800015);
++
++  if (!InjectedShellCode) {
++    InjectedShellCode = FindAndInjectIntoOsLoaderArm64TransferToKernel(
++        winloadBase,
++        NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_RUBIDIUM,
++        0x52800015);
++  }
++
++  if (!InjectedShellCode) {
++    InjectedShellCode = FindAndInjectIntoOsLoaderArm64TransferToKernel(
++        winloadBase,
++        NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_KRYPTON,
++        0x52800015);
++  }
++
++  if (!InjectedShellCode) {
++    InjectedShellCode = FindAndInjectIntoOsLoaderArm64TransferToKernel(
++        winloadBase,
++        NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_BROMINE,
++        0x52800014);
++  }
++
++  if (!InjectedShellCode) {
++    InjectedShellCode = FindAndInjectIntoOsLoaderArm64TransferToKernel(
++        winloadBase,
++        NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_SELENIUM,
++        0xD2800002);
++  }
++
++  if (!InjectedShellCode) {
++    InjectedShellCode = FindAndInjectIntoOsLoaderArm64TransferToKernel(
++        winloadBase,
++        NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET_GERMANIUM,
++        0xD2800002);
++  }
++
++  if (!InjectedShellCode) {
++    InjectedShellCode = FindAndInjectIntoOsLoaderArm64TransferToKernel(
++        winloadBase,
++        NT_OS_LOADER_ARM64_TRANSFER_TO_KERNEL_FUNCTION_OFFSET,
++        0xD2800002);
++  }
++}
++
+ VOID KernelErrataPatcherApplyReadACTLREL1Patches(
+     EFI_PHYSICAL_ADDRESS Base, UINTN Size, BOOLEAN IsInFirmwareContext)
+ {
+-  // Fix up #0 (28 10 38 D5 -> 08 00 80 D2) (ACTRL_EL1 Register Read)
+   UINT8                FixedInstruction0[] = {0x08, 0x00, 0x80, 0xD2};
+   EFI_PHYSICAL_ADDRESS IllegalInstruction0 =
+       FindPattern(Base, Size, "28 10 38 D5");
+@@ -53,10 +215,6 @@ VOID KernelErrataPatcherApplyReadACTLREL1Patches(
+         IllegalInstruction0, (EFI_PHYSICAL_ADDRESS)FixedInstruction0,
+         sizeof(FixedInstruction0));
+ 
+-    // Commenting out for boot speed optimization purposes, as there's only
+-    // two (3 for VB) read occurences really in the kernel and one in winload
+-
+-    // IllegalInstruction0 = FindPattern(Base, Size, "28 10 38 D5");
+     if (IsInFirmwareContext) {
+       IllegalInstruction0 = 0;
+     }
+@@ -75,7 +233,6 @@ VOID KernelErrataPatcherApplyReadACTLREL1Patches(
+ VOID KernelErrataPatcherApplyWriteACTLREL1Patches(
+     EFI_PHYSICAL_ADDRESS Base, UINTN Size, BOOLEAN IsInFirmwareContext)
+ {
+-  // Fix up #1 (29 10 18 D5 -> 1F 20 03 D5) (ACTRL_EL1 Register Write)
+   UINT8                FixedInstruction1[] = {0x1F, 0x20, 0x03, 0xD5};
+   EFI_PHYSICAL_ADDRESS IllegalInstruction1 =
+       FindPattern(Base, Size, "29 10 18 D5");
+@@ -94,10 +251,6 @@ VOID KernelErrataPatcherApplyWriteACTLREL1Patches(
+         IllegalInstruction1, (EFI_PHYSICAL_ADDRESS)FixedInstruction1,
+         sizeof(FixedInstruction1));
+ 
+-    // Commenting out for boot speed optimization purposes, as there's only
+-    // one write occurence really in the kernel
+-
+-    // IllegalInstruction1 = FindPattern(Base, Size, "29 10 18 D5");
+     IllegalInstruction1 = 0;
+   }
+ }
+@@ -105,8 +258,6 @@ VOID KernelErrataPatcherApplyWriteACTLREL1Patches(
+ VOID KernelErrataPatcherApplyIncoherentCacheConfigurationPatches(
+     EFI_PHYSICAL_ADDRESS Base, UINTN Size, BOOLEAN IsInFirmwareContext)
+ {
+-  // Fix up #3 (KiCacheInitialize (Bugcheck call (first)) -> 1F 20 03 D5)
+-  // (KiCacheInitialize (Bugcheck call (first)) -> NOP)
+   UINT8 NopInstruction[] = {0x1F, 0x20, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5,
+                             0x1F, 0x20, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5};
+   EFI_PHYSICAL_ADDRESS KiCacheInitializeBC1 =
+@@ -128,10 +279,83 @@ VOID KernelErrataPatcherApplyIncoherentCacheConfigurationPatches(
+   }
+ }
+ 
++
++VOID KernelErrataPatcherApplyHeterogeneousErrataPatches(
++    EFI_PHYSICAL_ADDRESS Base, UINTN Size, BOOLEAN IsInFirmwareContext)
++{
++  // 1. KiInitializeProcessor heterogeneous feature check bypass
++  // Pattern: 42 05 00 58 E8 03 40 F9 49 00 40 F9 28 01 28 EA 61 03 00 54
++  EFI_PHYSICAL_ADDRESS KiInitProc = FindPattern(
++      Base, Size, "42 05 00 58 E8 03 40 F9 49 00 40 F9 28 01 28 EA 61 03 00 54");
++  if (KiInitProc != 0) {
++    UINT8 BranchInstruction[] = {0xFA, 0xFF, 0xFF, 0x17}; // b #-24 (jump to 0x958b90 success exit)
++    if (IsInFirmwareContext) {
++      FirmwarePrint(L"KiInitializeProcessor/Errata -> (phys) 0x%p\n", KiInitProc);
++    } else {
++      ContextPrint(L"KiInitializeProcessor/Errata -> (virt) 0x%p\n", KiInitProc);
++    }
++    CopyMemory(KiInitProc, (EFI_PHYSICAL_ADDRESS)BranchInstruction, sizeof(BranchInstruction));
++  }
++
++  // 2. KiInitializeKernel KPRCB mismatch checks
++  EFI_PHYSICAL_ADDRESS KiInitKernel = FindPattern(
++      Base, Size,
++      "49 19 49 B9 68 1A 49 B9 1F 01 09 6B 61 0E 00 54 49 1D 49 B9 68 1E 49 B9 1F 01 09 6B E1 0D 00 54");
++  if (KiInitKernel != 0) {
++    UINT8 NopInstruction[] = {0x1F, 0x20, 0x03, 0xD5};
++    if (IsInFirmwareContext) {
++      FirmwarePrint(L"KiInitializeKernel/Errata    -> (phys) 0x%p\n", KiInitKernel);
++    } else {
++      ContextPrint(L"KiInitializeKernel/Errata    -> (virt) 0x%p\n", KiInitKernel);
++    }
++    // Nop branch 1 at offset 12
++    CopyMemory(KiInitKernel + 12, (EFI_PHYSICAL_ADDRESS)NopInstruction, sizeof(NopInstruction));
++    // Nop branch 2 at offset 28
++    CopyMemory(KiInitKernel + 28, (EFI_PHYSICAL_ADDRESS)NopInstruction, sizeof(NopInstruction));
++    // Nop branch 3 at offset 48 (41 0D 00 54)
++    EFI_PHYSICAL_ADDRESS Branch3 = KiInitKernel + 48;
++    UINT32 Instr3 = *(UINT32 *)Branch3;
++    if ((Instr3 & 0xFF000000) == 0x54000000) {
++      CopyMemory(Branch3, (EFI_PHYSICAL_ADDRESS)NopInstruction, sizeof(NopInstruction));
++    }
++  }
++
++  // 3. PAC Consistency Check Bypass
++  EFI_PHYSICAL_ADDRESS PacCheck = FindPattern(
++      Base, Size, "08 99 6A 39 5F 00 08 6B 60 FF FF 54");
++  if (PacCheck != 0) {
++    UINT8 BranchInstruction[] = {0xFB, 0xFF, 0xFF, 0x17}; // b #-20 (jump to 0xa058a4 success exit)
++    if (IsInFirmwareContext) {
++      FirmwarePrint(L"PacCheck/Errata              -> (phys) 0x%p\n", PacCheck + 8);
++    } else {
++      ContextPrint(L"PacCheck/Errata              -> (virt) 0x%p\n", PacCheck + 8);
++    }
++    CopyMemory(PacCheck + 8, (EFI_PHYSICAL_ADDRESS)BranchInstruction, sizeof(BranchInstruction));
++  }
++
++  // 4. 22631.5909 KiInitializeKernel KPRCB mismatch checks
++  EFI_PHYSICAL_ADDRESS KiInitKernel22631 = FindPattern(
++      Base, Size,
++      "49 99 48 B9 68 9A 48 B9 1F 01 09 6B A1 0A 00 54 49 9D 48 B9 68 9E 48 B9 1F 01 09 6B 21 0A 00 54");
++  if (KiInitKernel22631 != 0) {
++    UINT8 NopInstruction[] = {0x1F, 0x20, 0x03, 0xD5};
++    CopyMemory(KiInitKernel22631 + 12, (EFI_PHYSICAL_ADDRESS)NopInstruction, sizeof(NopInstruction));
++    CopyMemory(KiInitKernel22631 + 28, (EFI_PHYSICAL_ADDRESS)NopInstruction, sizeof(NopInstruction));
++    CopyMemory(KiInitKernel22631 + 48, (EFI_PHYSICAL_ADDRESS)NopInstruction, sizeof(NopInstruction));
++  }
++
++  // 5. 22631.5909 PAC Consistency Check Bypass
++  EFI_PHYSICAL_ADDRESS PacCheck22631 = FindPattern(
++      Base, Size, "08 81 69 39 DF 01 08 6B 40 FF FF 54");
++  if (PacCheck22631 != 0) {
++    UINT8 BranchInstruction22631[] = {0xFA, 0xFF, 0xFF, 0x17}; // b #-24
++    CopyMemory(PacCheck22631 + 8, (EFI_PHYSICAL_ADDRESS)BranchInstruction22631, sizeof(BranchInstruction22631));
++  }
++}
++
+ VOID KernelErrataPatcherApplyPsciMemoryProtectionPatches(
+     EFI_PHYSICAL_ADDRESS Base, UINTN Size, BOOLEAN IsInFirmwareContext)
+ {
+-  // Fix up #0 (PsciMemProtect -> C0 03 5F D6) (PsciMemProtect -> RET)
+   UINT8                RetInstruction[] = {0xC0, 0x03, 0x5F, 0xD6};
+   EFI_PHYSICAL_ADDRESS PatternMatch     = FindPattern(
+           Base, Size, "D5 02 00 18 03 00 80 D2 02 00 80 D2 01 00 80 D2");
+@@ -154,6 +378,107 @@ VOID KernelErrataPatcherApplyPsciMemoryProtectionPatches(
+   }
+ }
+ 
++VOID KernelErrataPatcherApplyGicV3IrmPatches(
++    EFI_PHYSICAL_ADDRESS Base, UINTN Size, BOOLEAN IsInFirmwareContext)
++{
++  // 1. Find msr icc_sgi1r_el1, x10 (0xD518CBAA -> AA CB 18 D5)
++  // Or msr icc_sgi1r_el1, x8 (0xD518CBA8 -> A8 CB 18 D5)
++  EFI_PHYSICAL_ADDRESS GicInstr = FindPattern(Base, Size, "AA CB 18 D5");
++  BOOLEAN              IsX8     = FALSE;
++
++  if (GicInstr == 0) {
++    GicInstr = FindPattern(Base, Size, "A8 CB 18 D5");
++    IsX8     = TRUE;
++  }
++
++  // 2. Find Real Estate anchor (0x0009001600090003 -> 03 00 09 00 16 00 09 00)
++  EFI_PHYSICAL_ADDRESS RealEstate =
++      FindPattern(Base, Size, "03 00 09 00 16 00 09 00");
++
++  if (GicInstr != 0 && RealEstate != 0) {
++    EFI_PHYSICAL_ADDRESS CodeLocation =
++        RealEstate - ARM64_TOTAL_INSTRUCTION_LENGTH(42);
++
++    if (IsInFirmwareContext) {
++      FirmwarePrint(
++          L"GicV3IrmPatch: GicInstr=0x%p, CodeLocation=0x%p\n", GicInstr,
++          CodeLocation);
++    }
++    else {
++      ContextPrint(
++          L"GicV3IrmPatch: GicInstr=0x%p, CodeLocation=0x%p\n", GicInstr,
++          CodeLocation);
++    }
++
++    // 23 instructions (92 bytes)
++    // Hook preserves caller registers (uses caller-saved x8,x9,x10,x11,x12,w13)
++    UINT32 HookInstructionsX10[] = {
++        0xa9bf7bfd, // stp x29, x30, [sp, #-16]!
++        0x910003fd, // mov x29, sp
++        0xb640024a, // tbz x10, #40, +0x48 (0x50)
++        0x9257f94a, // and x10, x10, #0xfffffeffffffffff
++        0xb240014a, // orr x10, x10, #1
++        0xaa0a03eb, // mov x11, x10
++        0xd53800a9, // mrs x9, mpidr_el1
++        0x92780d29, // and x9, x9, #0xf00
++        0xd280000c, // mov x12, #0
++        0x5280010d, // mov w13, #8
++        0xeb49219f, // cmp x12, x9, lsr #8
++        0x540000a0, // b.eq +0x14 (0x40)
++        0xd370bd88, // lsl x8, x12, #16
++        0xaa08016a, // orr x10, x11, x8
++        0xd518cbaa, // msr icc_sgi1r_el1, x10
++        0xd5033f9f, // dsb sy
++        0x9100058c, // add x12, x12, #1
++        0x510005ad, // sub w13, w13, #1
++        0x35ffff0d, // cbnz w13, -0x20 (0x28)
++        0x14000002, // b +0x8 (0x54)
++        0xd518cbaa, // msr icc_sgi1r_el1, x10
++        0xa8c17bfd, // ldp x29, x30, [sp], #16
++        0xd65f03c0, // ret
++    };
++
++    UINT32 HookInstructionsX8[] = {
++        0xa9bf7bfd, // stp x29, x30, [sp, #-16]!
++        0x910003fd, // mov x29, sp
++        0xb6400248, // tbz x8, #40, +0x48 (0x50)
++        0x9257f908, // and x8, x8, #0xfffffeffffffffff
++        0xb2400108, // orr x8, x8, #1
++        0xaa0803eb, // mov x11, x8
++        0xd53800a9, // mrs x9, mpidr_el1
++        0x92780d29, // and x9, x9, #0xf00
++        0xd280000c, // mov x12, #0
++        0x5280010d, // mov w13, #8
++        0xeb49219f, // cmp x12, x9, lsr #8
++        0x540000a0, // b.eq +0x14 (0x40)
++        0xd370bd8a, // lsl x10, x12, #16
++        0xaa0a0168, // orr x8, x11, x10
++        0xd518cba8, // msr icc_sgi1r_el1, x8
++        0xd5033f9f, // dsb sy
++        0x9100058c, // add x12, x12, #1
++        0x510005ad, // sub w13, w13, #1
++        0x35ffff0d, // cbnz w13, -0x20 (0x28)
++        0x14000002, // b +0x8 (0x54)
++        0xd518cba8, // msr icc_sgi1r_el1, x8
++        0xa8c17bfd, // ldp x29, x30, [sp], #16
++        0xd65f03c0, // ret
++    };
++
++    UINT32 *Hook     = IsX8 ? HookInstructionsX8 : HookInstructionsX10;
++    UINTN   HookSize = sizeof(HookInstructionsX10);
++
++    // Copy hook code to CodeLocation
++    CopyMemory(CodeLocation, (EFI_PHYSICAL_ADDRESS)Hook, HookSize);
++
++    // Replace msr icc_sgi1r_el1 instruction with bl CodeLocation
++    UINT32 BranchInstruction =
++        ARM64_BRANCH_LOCATION_INSTRUCTION(GicInstr, CodeLocation);
++    CopyMemory(
++        GicInstr, (EFI_PHYSICAL_ADDRESS)&BranchInstruction,
++        sizeof(BranchInstruction));
++  }
++}
++
+ EFI_STATUS
+ EFIAPI
+ KernelErrataPatcherExitBootServices(
+@@ -162,9 +487,12 @@ KernelErrataPatcherExitBootServices(
+     IN PLOADER_PARAMETER_BLOCK loaderBlockX20,
+     IN EFI_PHYSICAL_ADDRESS    returnAddress)
+ {
+-  // Might be called multiple times by winload in a loop failing few times
+   gBS->ExitBootServices = EfiExitBootServices;
+ 
++  // 1. First, apply modern winload transfer injection (covers winload path)
++  OslInterceptMain(returnAddress);
++
++  // 2. Second, attempt direct ApplicationContext in-memory kernel patch
+   PLOADER_PARAMETER_BLOCK loaderBlock = loaderBlockX19;
+ 
+   if (loaderBlock == NULL ||
+@@ -183,7 +511,6 @@ KernelErrataPatcherExitBootServices(
+       returnAddress, SCAN_MAX,
+       "1F 04 00 71 33 11 88 9A 28 00 40 B9 1F 01 00 6B");
+ 
+-  // BlpArchSwitchContext
+   BlpArchSwitchContext =
+       (BL_ARCH_SWITCH_CONTEXT)(PatternMatch - ARM64_TOTAL_INSTRUCTION_LENGTH(9));
+ 
+@@ -199,21 +526,8 @@ KernelErrataPatcherExitBootServices(
+   FirmwarePrint(
+       L"BlpArchSwitchContext      -> (phys) 0x%p\n", BlpArchSwitchContext);
+ 
+-  // Fix up winload.efi
+-  // This fixes Boot Debugger
+-  FirmwarePrint(
+-      L"Patching OsLoader         -> (phys) 0x%p (size) 0x%p\n", returnAddress,
+-      SCAN_MAX);
+-
+   KernelErrataPatcherApplyReadACTLREL1Patches(returnAddress, SCAN_MAX, TRUE);
+ 
+-  /*
+-   * Switch context to (as defined by winload) application context
+-   * Within this context only the virtual addresses are valid
+-   * Real/physical addressing is not used
+-   * We can not use any EFI services unless we switch back!
+-   * To print on screen use ContextPrint define
+-   */
+   BlpArchSwitchContext(ApplicationContext);
+ 
+   UINT32 OsMajorVersion = loaderBlock->OsMajorVersion;
+@@ -230,7 +544,6 @@ KernelErrataPatcherExitBootServices(
+         L"Incompatible!           -> OsMajorVersion: %d OsMinorVersion: %d "
+         L"Size: %d\n",
+         OsMajorVersion, OsMinorVersion, Size);
+-
+     goto exitToFirmware;
+   }
+ 
+@@ -241,7 +554,6 @@ KernelErrataPatcherExitBootServices(
+     ContextPrint(
+         L"Failed to find ntoskrnl.exe in OslLoaderBlock(0x%p)!\n",
+         kernelModule.DllBase);
+-
+     goto exitToFirmware;
+   }
+ 
+@@ -255,23 +567,24 @@ KernelErrataPatcherExitBootServices(
+         L"Patching OsKernel         -> (virt) 0x%p (size) 0x%p\n", kernelBase,
+         kernelSize);
+ 
+-    // Fix up ntoskrnl.exe
++    // Apply all kernel patches
+     KernelErrataPatcherApplyReadACTLREL1Patches(kernelBase, kernelSize, FALSE);
+     KernelErrataPatcherApplyWriteACTLREL1Patches(kernelBase, kernelSize, FALSE);
+     KernelErrataPatcherApplyIncoherentCacheConfigurationPatches(
+         kernelBase, kernelSize, FALSE);
++    KernelErrataPatcherApplyHeterogeneousErrataPatches(
++        kernelBase, kernelSize, FALSE);
+     KernelErrataPatcherApplyPsciMemoryProtectionPatches(
+         kernelBase, kernelSize, FALSE);
++    KernelErrataPatcherApplyGicV3IrmPatches(kernelBase, kernelSize, FALSE);
+   }
+ 
+ exitToFirmware:
+-  // Switch back to firmware context before calling real ExitBootServices
+   BlpArchSwitchContext(FirmwareContext);
+ 
+ exit:
+   FirmwarePrint(L"OslFwpKernelSetupPhase1   <- (phys) 0x%p\n", returnAddress);
+ 
+-  // Call the original
+   return gBS->ExitBootServices(ImageHandle, MapKey);
+ }
+ 
+@@ -284,4 +597,4 @@ KernelErrataPatcherEntryPoint(
+   gBS->ExitBootServices = ExitBootServicesWrapper;
+ 
+   return EFI_SUCCESS;
+-}
+\ No newline at end of file
++}
+diff --git a/Platform/RenegadePkg/Drivers/KernelErrataPatcher/KernelErrataPatcher.h b/Platform/RenegadePkg/Drivers/KernelErrataPatcher/KernelErrataPatcher.h
+index 3f93ccf..e4b94bf 100755
+--- a/Platform/RenegadePkg/Drivers/KernelErrataPatcher/KernelErrataPatcher.h
++++ b/Platform/RenegadePkg/Drivers/KernelErrataPatcher/KernelErrataPatcher.h
+@@ -3,11 +3,11 @@
+   Patches NTOSKRNL to not cause a SError when reading/writing ACTLR_EL1
+   Patches NTOSKRNL to not cause a bugcheck when attempting to use
+   PSCI_MEMPROTECT Due to an issue in QHEE
++  Patches NTOSKRNL to work around GICv3 without IRM flag support errata (Secondary core freeze)
+ 
+   Based on https://github.com/SamuelTulach/rainbow
+-
+   Copyright (c) 2021 Samuel Tulach
+-  Copyright (c) 2022 DuoWoA authors
++  Copyright (c) 2022-2024 DuoWoA authors
+ 
+   SPDX-License-Identifier: MIT
+ 
+@@ -32,6 +32,10 @@
+ #define NT_OS_KERNEL_IMAGE_NAME L"ntoskrnl.exe"
+ #define ARM64_INSTRUCTION_LENGTH 4
+ #define ARM64_TOTAL_INSTRUCTION_LENGTH(x) (ARM64_INSTRUCTION_LENGTH * x)
++#define ARM64_BRANCH_LOCATION_INSTRUCTION(CurrentOffset, TargetOffset)         \
++  (0x94000000u |                                                               \
++   ((UINT32)((TargetOffset - CurrentOffset) / ARM64_INSTRUCTION_LENGTH) &      \
++    0x7FFFFFFu))
+ 
+ #define SCAN_MAX 0x5f5e100
+ #define SEC_TO_MICRO(x) ((UINTN)(x)*1000 * 1000)
+@@ -62,4 +66,4 @@ UINT64 FindPattern(
+     EFI_PHYSICAL_ADDRESS baseAddress, UINT64 size, const CHAR8 *pattern);
+ KLDR_DATA_TABLE_ENTRY *GetModule(LIST_ENTRY *list, const CHAR16 *name);
+ 
+-#endif /* _KERNEL_ERRATA_PATCHER_H_ */
+\ No newline at end of file
++#endif /* _KERNEL_ERRATA_PATCHER_H_ */

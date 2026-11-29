@@ -1,163 +1,124 @@
-# 小米平板 6S Pro（sheng / SM8550）移植记录
+# 小米平板 6S Pro（`sheng` / SM8550）UEFI 引导与 WoA 移植归档
 
-**Windows 11 ARM64 已经能跑起来，Linux 也能跑成一台完整可用的平板。**
-本文档记录硬件适配过程、实测数据，以及**一次代价很大的误判是怎么发生的**。
-
----
+本仓库整理归档了 **Xiaomi Pad 6S Pro 12.4（代号 `sheng`，SoC `SM8550` / 骁龙 8 Gen 2）** 到目前为止的 **UEFI 引导移植源码、ACPI 表、核心补丁集、Windows 侧自研驱动/分析工具以及踩坑与逆向技术文档**。
 
 > [!IMPORTANT]
-> ## 重要更正（2026-11-08）
->
-> 本仓库早期版本的结论是「整块 TLMM 被 hypervisor 划走，任何 OS 都碰不到，触控等全部判死」。
->
-> **这个结论是错的。**
->
-> 真实原因：TLMM 基址被改成了 `0x0F000000` —— 那个地址在硬件上**不存在**。
-> 正确基址是 **`0x0F100000`**，HLOS 侧一直可以自由读写。
-> 第二个错误是引脚值：MOSI / CS 的 mux 写成了 13，从来没接到 `qup1_se4`，所以 SPI 永远超时。
->
-> 修正后 UEFI 在真机上直接读写成功：
->
+> **核心技术更正（2026-11-08）**
+> 早期测试曾误判「整块 TLMM 被 hypervisor 封锁」。后续核实：SM8550 的真实 TLMM 基址为 **`0x0F100000`**（而非 `0x0F000000`），HLOS 侧一直可自由读写；此前 SPI 超时是因为 MOSI/CS 的 mux 值误配为 13。修正为 `0x0F100000` + `0x84`（`mux=1` → `qup1_se4`）后，UEFI v98 已在真机完成引脚配置与回读验证：
 > ```
-> [TCH] T3: readback 44=0x84 45=0x84 46=0x84 47=0x84   ← 四个脚 mux 成功
-> [TCH] T4: GPIO24 CFG=0x243 IO=0x3                     ← 复位释放
+> [TCH] T3: readback 44=0x84 45=0x84 46=0x84 47=0x84
+> [TCH] T4: GPIO24 CFG=0x243 IO=0x3
 > ```
->
-> 完整复盘见 [`docs/01-TLMM基址与引脚复用.md`](docs/01-TLMM基址与引脚复用.md)。
 
 ---
 
 ## 目录
 
-- [现状](#现状)
-- [核心结论](#核心结论)
-- [关键数据速查](#关键数据速查)
-- [一条通用经验](#一条通用经验)
-- [仓库内容](#仓库内容)
-- [不包含的内容](#不包含的内容)
+- [UEFI 引导成果（核心）](#uefi-引导成果核心)
+- [整体硬件适配现状](#整体硬件适配现状)
+- [关键硬件速查](#关键硬件速查)
+- [仓库结构](#仓库结构)
+- [文档导航](#文档导航)
+- [版权与排除清单](#版权与排除清单)
 
 ---
 
-## 现状
+## UEFI 引导成果（核心）
 
-设备：小米平板 6S Pro 12.4，代号 `sheng`，SoC `SM8550`（骁龙 8 Gen 2）。
+基于 [`edk2-porting/edk2-msm`](https://github.com/edk2-porting/edk2-msm)（基准 commit `e195262`），完整移植源码与构建说明位于 [`src/uefi/`](src/uefi/README.md)：
 
-### A. Windows（WoA，`edk2-msm` UEFI 引导 Windows 11 ARM64）
-
-| 功能 | 状态 |
-| :--- | :--- |
-| 8 核 SMP | ✅ 全部在线 |
-| UFS 存储 | ✅ 可作系统盘 |
-| USB | ✅ XHCI，外接键鼠/扩展坞可用（需独立 PD 供电） |
-| 显示 | ✅ XBL 点亮的 splash framebuffer（亮度和加速受限） |
-| **触控引脚 mux** | ✅ **UEFI v98 实机验证通过** |
-| 触控 SPI / 固件下载 | ⏳ 待验证（需重装 Windows 后测） |
-| 键盘 / 触控板 | ⏳ 引脚不再是障碍，缺 Windows 驱动 |
-| WiFi / 蓝牙 | ⏳ 使能引脚可写，缺驱动与固件 |
-| 音频 / GPU 加速 / 睡眠 | ⚠️ 缺高通专有驱动或签名固件 |
-
-### B. Linux（同一台机器，另一条线，反而先跑通了）
-
-Ubuntu 24.04 + GNOME：
-
-| 功能 | 状态 |
-| :--- | :--- |
-| 触控（Novatek NT36532） | ✅ |
-| 磁吸键盘 + 触控板 | ✅ |
-| 显示 + GPU 加速（Adreno 740 / GMU v4.1.9） | ✅ |
-| WiFi（ath12k / WCN7850） | ✅ |
-| 蓝牙 | ✅ |
-| 开机进桌面 | ✅ 约 18 秒，自动登录 |
-| 音频（WCD9385 / SoundWire） | ❌ 编解码器未枚举，ADSP GPR 超时 |
-
-这条线顺带成了**判断「硬件到底好不好」的黄金参照**——凡是在 Linux 里能用的外设，
-就说明 HLOS 侧本来就有访问权限。
+- **平台定义与内存映射**（[`src/uefi/Platform/Xiaomi/sm8550/`](src/uefi/Platform/Xiaomi/sm8550/)）：
+  - `sheng.dsc` / `sheng.fdf.inc` / `configs/devices/sheng.conf`
+  - `PlatformMemoryMapLib`：避让 ADSP/SLPI 保留区（`0x80000000 - 0xA3080000`），重定位 UEFI 区域并配置正确的 SM8550 TLMM 地址空间。
+- **纯文本 ACPI 表源码**（仅含 `.dsl`/`.asl`，不含二进制 `.aml`）：
+  - 精简 `DSDT.dsl`（含 xHCI `PNP0D10`、QUP `SPI4`、触控节点 `TSC1` 等）
+  - `SSDT-PEP0.asl` / `SSDT-PEP0-stage1.asl`（用于 SM8550 PEPD 两阶段验证）
+  - `APIC.dsl`、`FACP.dsl`、`GTDT.dsl`、`PPTT.dsl`
+- **UEFI 核心补丁集**（[`src/uefi/patches/`](src/uefi/patches/)）：
+  - `PlatformBm.patch`：SPMI 物理按键映射、`IsOsLoader()` 解决图形 Boot Menu 按键失效、DWC3/eUSB2 PHY 唤醒序列、TLMM 触控引脚配置。
+  - `KernelErrataPatcher.patch` + `ShellCode.h`：适配新版 Windows 11 ARM64 与异构核心 `0x3E` Errata 绕过。
+  - `sm8550-platform.patch`：启用 `NonDiscoverablePciDeviceDxe` / `XhciDxe` 与 `KernelErrataPatcher` Apriori 调度。
 
 ---
 
-## 核心结论
+## 整体硬件适配现状
 
-卡了整整一轮的问题，说到底只有两处写错：
+### A. Windows on ARM（`edk2-msm` UEFI 引导 Windows 11 ARM64）
 
-| 位置 | 错 | 对 |
+| 模块 / 功能 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| TLMM 基址 | `0x0F000000`（不存在，访问即中止） | **`0x0F100000`** |
-| GPIO45 / 47 的 CFG | `0x02B4`（mux = 13） | **`0x0084`**（mux = 1 = qup1_se4） |
+| **UEFI 显示（SimpleFB）** | ✅ | 3048×2032 Dual-DSI Framebuffer（`0xB8000000`）正常输出 |
+| **8 核 SMP** | ✅ | 通过 PPTT/MADT/KernelErrataPatcher 全核上线 |
+| **UFS 4.0 存储** | ✅ | UEFI BlockIo 与 Windows 系统盘读写稳定 |
+| **SPMI 物理按键** | ✅ | 音量键/电源键映射正常，Boot Menu 不再失灵 |
+| **USB（xHCI + eUSB2 PHY）** | ✅ | 外接键鼠/扩展坞可用（需使用**无 HDMI/DP 芯片且带独立 PD 供电**的扩展坞） |
+| **触控引脚 mux** | ✅ | UEFI v98 已实机读写回读一致（GPIO44..47 = `0x84`, GPIO24 = `0x243`） |
+| **触控 SPI / PEP** | ⏳ | 已完成 `qcspi8380.sys` 依赖逆向与 `qcpep` 时钟表结构解析，待继续验证 |
+| **音频 / GPU 加速 / 睡眠** | ⚠️ | 缺乏高通 SM8550 Windows 专有签名驱动与固件 |
 
-改完之后，UEFI 能读、能写、能回读一致，SPI 引脚正确接到 QUP 上。
+### B. Linux 对照线（Ubuntu 24.04 + `sm8550-mainline`）
 
-**「hypervisor 封锁」是怎么被推出来的**——值得单独看，因为每一步单看都合理：
-访问错误地址 → 崩溃 → 归因「被总线拒绝」→ 找到 Android 里真实存在的
-`tlmm-vm-mem-access` / `qts,trusted-touch` 节点 → 结论自洽，于是不再怀疑地址。
-反证其实一直摆在手边：同一台机器上 Android 和 Linux 的触控都是好的。
-
-详细时间线见 [`docs/02-尝试记录与失败清单.md`](docs/02-尝试记录与失败清单.md)。
+同一台机器通过 `map220v/sm8550-mainline` 跑通 Ubuntu 24.04（触控、磁吸键盘、GPU Adreno 740、WiFi、蓝牙全部可用），作为硬件权限与寄存器状态的黄金对照（详见 [`docs/07-Linux分支跑通记录.md`](docs/07-Linux分支跑通记录.md)）。
 
 ---
 
-## 关键数据速查
+## 关键硬件速查
 
 | 项 | 值 |
 | :--- | :--- |
-| TLMM | `0x0F100000`，每脚 4 KB，映射 4 MB 覆盖 214 脚 |
-| 引脚位段 | `mux=[5:2]` `pull=[1:0]` `drv=[8:6]` `oe=bit9` |
-| qup1_se4 功能值 | `0x84`（mux=1，drv=2，无上下拉） |
-| 触控复位 | GPIO24，`CFG=0x243`，`IO=0x2`（输出高 = 出复位） |
-| 触控中断 | GPIO25，低有效 + 上拉 |
-| QUP SE4 | `0x00A90000`，SPI 19.2 MHz，mode 0，CS0 |
-| QUP 分支时钟 | `GCC 0x00152008`：bit0 使能，bit30 = HW_CTRL（RPMh 投票） |
-| 触控芯片 ID | 页 `0x1FB104` + `0x04` → `0E 00 04 32 65 03` |
-| 触控软复位 | `0x1FB43E`（走 SPI，不需要 GPIO） |
-| 触控帧 | 页 `0x117700` + `0x40`，760 字节，槽步长 `0x4C` |
-| 触控规格 | 60 × 40 通道，4 键，无 flash（每次开机下固件） |
-
-> ⚠️ `0xA92000`～`0xA92FFF` 这一页**硬件不存在**，读写即总线中止，任何上下文都别碰。
+| **TLMM 基址** | `0x0F100000`（每脚 4 KB，映射 4 MB 覆盖 214 脚；**切勿**使用 `0x0F000000`） |
+| **引脚位段** | `mux=[5:2]`、`pull=[1:0]`、`drv=[8:6]`、`oe=bit9` |
+| **触控 SPI 引脚（`qup1_se4`）** | GPIO44..47 = `0x84`（`mux=1`, `drv=2`, 无上下拉） |
+| **触控复位 / 中断** | GPIO24（`CFG=0x243`, `IO=0x2` 出复位）、GPIO25（低有效 + 上拉） |
+| **QUP SE4 / 时钟** | `0x00A90000`（SPI 19.2 MHz, mode 0, CS0）；`GCC 0x00152008` |
+| **eUSB2 PHY / DWC3** | `0x088E3000`（唤醒实测 `0x1F1F1F1F`）；`0x0A60C200`（`GUSB2PHYCFG0`） |
+| **Novatek NT36532** | 页 `0x1FB104 + 0x04` → `0E 00 04 32 65 03`，软复位 `0x1FB43E`，无 flash 架构 |
 
 ---
 
-## 一条通用经验
+## 仓库结构
 
-**先验证地址，再怀疑权限。**
-
-- 权限问题通常返回**错误码**（被拒）
-- 地址问题直接是**总线中止 / 崩溃**
-
-把「崩溃」读成「被拒」，就会一路推到「hypervisor 封锁」这种听着很硬、其实站不住的结论。
-可复用的判别方法（两分钟）：
-
-```bash
-ls /sys/kernel/debug/pinctrl/            # 设备名就是基址，如 f100000.pinctrl
-# 再读一个「应该非零」的已知寄存器 vs 一个「明确不存在」的地址，比对症状
+```
+.
+├── README.md
+├── LICENSE
+├── .gitignore
+├── docs/                       # 移植总结、误判复盘、逆向结论与排错手册
+├── evidence/                   # 逆向过程纯文本证据摘录
+└── src/
+    ├── uefi/                   # UEFI 移植源码、配置、ACPI ASL/DSL 与补丁集
+    │   ├── configs/devices/    # sheng.conf
+    │   ├── Platform/           # sheng.dsc, sheng.fdf.inc, PlatformMemoryMapLib, DSDT/SSDT, ShellCode.h
+    │   ├── Silicon/            # APIC/FACP/GTDT/PPTT (.dsl)
+    │   └── patches/            # PlatformBm.patch, KernelErrataPatcher.patch, sm8550-platform.patch
+    ├── driver/                 # Windows 侧自研驱动源码（ShengTouchDirect / TlmmProbe）
+    └── tools/                  # 自研分析脚本（dtbo/elf/hvc/PE/SPI/PEP 解析工具）
 ```
 
 ---
 
-## 仓库内容
+## 文档导航
 
-```
-docs/            逆向结论、误判复盘、排错手册
-src/uefi/        UEFI 改动补丁 + 说明
-src/driver/      Windows 侧自研驱动源码（触控 HID / TLMM+SPI 探针）
-src/tools/       解析脚本（dtbo / elf / hvc / 注册表 / PE）
-evidence/        证据摘录（纯文本）
-```
-
-值得单独看的几篇：
-
-- [`docs/01-TLMM基址与引脚复用.md`](docs/01-TLMM基址与引脚复用.md) —— 复盘：一个错误结论怎么自证的
-- [`docs/02-尝试记录与失败清单.md`](docs/02-尝试记录与失败清单.md) —— 每条路死在哪、返回码
-- [`docs/03-Gunyah协议逆向.md`](docs/03-Gunyah协议逆向.md) —— hypercall / msgq / RM 消息号（公开资料少见）
-- [`docs/06-排错手册.md`](docs/06-排错手册.md) —— 症状 → 原因
-- [`docs/07-Linux分支跑通记录.md`](docs/07-Linux分支跑通记录.md) —— 同一台机器跑 Ubuntu 的完整记录（触控/键盘/WiFi/蓝牙全通）
+- [`src/uefi/README.md`](src/uefi/README.md) — **UEFI 源码结构、改动说明与编译复现步骤**
+- [`docs/00-项目现状与结论.md`](docs/00-项目现状与结论.md) — 项目现状、核心结论与数据速查
+- [`docs/01-TLMM基址与引脚复用.md`](docs/01-TLMM基址与引脚复用.md) — TLMM 基址误判完整复盘
+- [`docs/02-尝试记录与失败清单.md`](docs/02-尝试记录与失败清单.md) — 各阶段尝试记录与失败返回码
+- [`docs/03-Gunyah协议逆向.md`](docs/03-Gunyah协议逆向.md) — Gunyah Hypercall / MsgQ / RM 协议逆向
+- [`docs/04-键盘触控板与dtbo.md`](docs/04-键盘触控板与dtbo.md) — 磁吸键盘、触控板与 dtbo 分析
+- [`docs/05-UEFI与驱动改动说明.md`](docs/05-UEFI与驱动改动说明.md) — UEFI 与自研驱动改动说明
+- [`docs/06-排错手册.md`](docs/06-排错手册.md) — 常见启动/蓝屏/总线故障排错手册
+- [`docs/07-Linux分支跑通记录.md`](docs/07-Linux分支跑通记录.md) — Linux 对照线跑通记录
+- [`docs/08-UEFI阶段USB输入适配封存记录.md`](docs/08-UEFI阶段USB输入适配封存记录.md) — UEFI 阶段 USB / eUSB2 PHY 适配与物理瓶颈总结
+- [`docs/09-Windows_SPI驱动与PEP依赖分析.md`](docs/09-Windows_SPI驱动与PEP依赖分析.md) — Windows SPI 总线驱动与 PEP 依赖静态分析
+- [`docs/10-PEP时钟表结构与E2验证说明.md`](docs/10-PEP时钟表结构与E2验证说明.md) — PEP 时钟表逆向结构与 E2 最小验证设计
 
 ---
 
-## 不包含的内容
+## 版权与排除清单
 
-以下属于厂商固件 / 第三方专有软件，不适合公开分发：
+为严格遵守开源规范并避免版权纠纷，本仓库**已剔除**以下所有专有或第三方受版权保护的内容，请勿向本仓库提交此类文件：
 
-- 设备固件镜像（`xbl_a.img`、`boot.img`、`dtbo.img`、UEFI `FD`）
-- `dump.dts`（整棵 922 KB 设备树）、`SYSTEM` 注册表 hive
-- 从其它机型提取的驱动包（Mi Pad 5 / Surface 等）
-- Novatek / Goodix 的厂商 `.sys`、`.bin` 固件
-- 已签名的自研 `.sys`（源码在 `src/driver/`，请自行编译签名）
+- 厂商固件与镜像：`xbl_a.img`、`boot*.img`、`uefi*.fd`、`dtbo.img`、`a740_zap.mbn`、`sheng.dtb`、`Platform/EFI_Binaries/*.efi`
+- 完整设备树与二进制 dump：`dump.dts`、`blobs/`、`samples/`、`CSRT`/`IORT`/`TPMDev.dat`
+- 微软系统文件与镜像：Windows ISO/WIM/PE、`bootmgfw.efi`、系统 DLL/EXE、注册表 Hive、`*.dmp` 崩溃转储
+- 第三方专有驱动包与闭源固件：他机提取驱动（Mi Pad 5 / Surface 等）、`qcspi*.sys`、`qcpep*.sys`、Novatek/Goodix `.bin` 固件、已签名的 `.sys`/`.cat`/`.cer`/`.pfx`
