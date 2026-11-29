@@ -1,14 +1,12 @@
 # 小米平板 6S Pro（`sheng` / SM8550）UEFI 引导与 WoA 移植
 
-> **项目状态：🚧 持续开发中（Active WIP — 本项目未归档、仍在持续推进！）**
->
 > 设备：**Xiaomi Pad 6S Pro 12.4**（代号 `sheng`，高通骁龙 8 Gen 2 / `SM8550`）
 > 已验证规格：**仅在 `12GB + 256GB` 版本上实机测试**，其他内存/存储配置（如 8+256 / 12+512 / 16+1T）未经测试，需自行验证（不同内存容量可能需核对 `PlatformMemoryMapLib.c`）。
 > 目标：构建稳定可复现的 `edk2-msm` UEFI 引导固件，推进 Windows 11 ARM64（WoA）与 Linux 主线双线适配。
 
 ---
 
-## 📦 预编译 UEFI 固件下载（Release `v0.1.0`）
+## 预编译 UEFI 固件
 
 最新可用且实机验证通过的 UEFI 引导镜像已发布在 GitHub Releases：
 
@@ -22,16 +20,16 @@
   - 触控引脚 TLMM 配置（`0x0F100000`，GPIO44..47 = `0x84`，GPIO24 复位释放）及修正后的 DSDT `SPI4` (`RevisionId == 1`)
 
 ```bash
-# 临时引导测试（不覆盖分区，重启即恢复）
+# 临时引导测试
 fastboot boot boot-sheng-uefi-v0.1.0.img
 
-# 如需刷入 boot_a / boot_b 分区（请先备份原厂 boot）
+# 如需刷入 boot_a / boot_b 分区
 fastboot flash boot_a boot-sheng-uefi-v0.1.0.img
 ```
 
 ---
 
-## 🛠️ UEFI 固件完整编译教程
+## UEFI 固件完整编译
 
 本仓库的 UEFI 移植基于 [`edk2-porting/edk2-msm`](https://github.com/edk2-porting/edk2-msm)（基准 commit `e195262`），完整源码与补丁位于 [`src/uefi/`](src/uefi/README.md)。
 
@@ -70,13 +68,13 @@ git apply "$SHENG_REPO/src/uefi/patches/KernelErrataPatcher.patch"
 git apply "$SHENG_REPO/src/uefi/patches/sm8550-platform.patch"
 ```
 
-### 4. 准备设备闭源二进制与 DTB（版权隔离项）
+### 4. 准备设备闭源二进制与 DTB
 
 由于版权原因，以下文件未随仓库分发，需自行从设备或上游 `edk2-msm-binary` 获取：
 - `Platform/EFI_Binaries/`：高通 SM8550 XBL DXE 驱动模块
 - `Platform/Xiaomi/sm8550/FdtBlob_compat/sheng.dtb`：小米平板 6S Pro 设备树二进制
 
-### 5. 编译 ACPI 表（`.dsl` / `.asl` → `.aml`）
+### 5. 编译 ACPI 表
 
 ```bash
 cd Platform/Xiaomi/sm8550/AcpiTables
@@ -101,9 +99,9 @@ cd ../../../..
 
 ---
 
-## 📊 整体硬件适配进度
+## 整体硬件适配进度
 
-### A. Windows on ARM（`edk2-msm` UEFI → Windows 11 ARM64）
+### A. Windows on ARM
 
 | 模块 / 功能 | 状态 | 说明 |
 | :--- | :---: | :--- |
@@ -116,7 +114,7 @@ cd ../../../..
 | **触控 SPI / PEP 驱动** | 🚧 | 进行中：已完成 `qcspi8380` 依赖分析与 `qcpep` 时钟表结构解析，持续推进 |
 | **音频 / GPU 加速 / 睡眠** | 🚧 | 待适配高通 SM8550 Windows 驱动与 PEP 电源域 |
 
-### B. Linux 对照线（Ubuntu 24.04 + `sm8550-mainline`）
+### B. Linux 对照线
 
 同一台机器通过 `map220v/sm8550-mainline` 跑通 Ubuntu 24.04 + GNOME，当前状态：
 
@@ -126,11 +124,11 @@ cd ../../../..
 | **磁吸键盘 + 触控板** | ✅ | `nanosic_wn8030` 正常 |
 | **显示 + GPU 加速** | ✅ | Adreno 740 + GMU v4.1.9 正常 |
 | **WiFi / 蓝牙** | ✅ | `ath12k` (WCN7850) / `hci0` 正常 |
-| **音频（WCD9385 + 6× CS35L43）** | ✅ | **扬声器与耳机播放已打通**（`q6apm-dai` + UCM `HiFi.conf` 修正）；录音通路待完善 |
+| **音频（WCD9385 + 6× CS35L43）** | ✅ | **扬声器与耳机播放正常**（`q6apm-dai` + UCM `HiFi.conf` 修正）；录音通路待完善 |
 
 ---
 
-## 🔑 关键硬件数据速查
+## 关键硬件数据
 
 | 项 | 值 |
 | :--- | :--- |
@@ -144,7 +142,7 @@ cd ../../../..
 
 ---
 
-## 📁 仓库结构与文档导航
+## 仓库结构与文档导航
 
 ```
 .
@@ -176,6 +174,6 @@ cd ../../../..
 
 ---
 
-## ⚖️ 版权与排除清单
+## 版权与排除清单
 
 本仓库严格遵守开源规范，**已剔除**所有专有或受第三方版权保护的二进制与数据文件（包含但不限于 `Platform/EFI_Binaries/*.efi`、`boot*.img`、`uefi*.fd`、`*.aml`、`*.dtb`、`dump.dts`、`blobs/`、`samples/`、Windows 系统镜像/DLL/注册表 Hive/Dump、第三方闭源驱动及已签名的 `.sys`/`.cat`/`.cer`）。预编译 UEFI 固件仅作为二进制产物挂载于 GitHub Releases。
