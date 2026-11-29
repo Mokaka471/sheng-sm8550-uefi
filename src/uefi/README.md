@@ -3,6 +3,8 @@
 本目录包含基于 [`edk2-porting/edk2-msm`](https://github.com/edk2-porting/edk2-msm)（基准 commit `e195262`）的小米平板 6S Pro 12.4（`sheng` / SM8550）UEFI 引导移植完整源码、平台内存映射、ACPI ASL/DSL 表及核心补丁。
 
 > 预编译可用镜像可在 [GitHub Releases (`v0.1.0`)](https://github.com/Mokaka471/sheng-sm8550-uefi/releases/tag/v0.1.0) 直接下载。
+>
+> **兼容性提示**：本 UEFI 固件与内存映射目前**仅在 `12GB + 256GB` 机型上实机测试通过**；其他配置（如 8+256 / 12+512 / 16+1T）未测试，请务必先使用 `fastboot boot` 临时引导测试，不同内存容量可能需要根据实机内存分布调整 `PlatformMemoryMapLib.c`。
 
 ---
 
