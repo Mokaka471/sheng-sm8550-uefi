@@ -7,11 +7,7 @@
 
 ## 1. 为什么会有这条线
 
-Windows 那边卡在触控上很久。为了确认「是驱动问题还是硬件根本不能访问」，
-用社区内核（`sai10cean/Xiaomipad-6s-pro-Linux` / `map220v/sm8550-mainline` sheng 分支）
-跑了一次 Linux —— 结果是触控、键盘、触控板、WiFi、蓝牙全通。
-
-**这一步直接证伪了「TLMM 被 hypervisor 封锁」的错误结论**，是整个项目的转折点。
+在推进 Windows 侧驱动的同时，使用社区内核（`sai10cean/Xiaomipad-6s-pro-Linux` / `map220v/sm8550-mainline` sheng 分支）跑通了一套完整的 Ubuntu 24.04 + GNOME 环境，作为评估本机硬件状态、寄存器配置与引脚复用的黄金对照。
 
 ---
 
@@ -90,23 +86,26 @@ adreno 3d00000.gpu: Direct firmware load for qcom/a740_sqe.fw failed with error 
 | WiFi（ath12k / WCN7850） | ✅ |
 | 蓝牙 | ✅ `QCA setup on UART is completed` |
 | 开机进桌面 | ✅ 约 18 秒，GDM 自动登录 |
-| 音频（WCD9385 / SoundWire） | ❌ 未解决 |
+| 音频（WCD9385 + 6× CS35L43） | ✅ **扬声器与耳机播放已打通**（录音通路待完善） |
 
 ---
 
-## 5. 音频为什么没通
+## 5. 音频打通记录（扬声器 / 耳机播放已可用）
 
-```
-platform sound: deferred probe pending: snd-sc8280xp: WCD Playback: codec dai not found
-/proc/asound/cards → no soundcards
-```
+早期测试时曾出现 `snd-sc8280xp: WCD Playback: codec dai not found`、`/proc/asound/cards` 为空及 `q6apm-dai: DSP returned error[100100c] 1`（`Memory_map_regions failed` / `Buffer Allocation failed rc = -22`），导致播放失败或系统只显示 Dummy Output。
 
-- `soundwire_qcom` 控制器能绑上（DT 是 `qcom,soundwire-v2.0.0`，驱动 alias 覆盖）
-- 但 `/sys/bus/soundwire/devices/` 始终为空 → **WCD9385 没在总线上应答**
-- 同时 `qcom-apm gprsvc: CMD timeout for [1001021]` → **ADSP 的 GPR 服务没就绪**
+后续排查与修复要点如下：
 
-也就是说要同时解决「编解码器枚举（供电/复位）」和「ADSP 音频服务」两件事，
-属于需要单独攻关的一块。它不影响其它功能。
+1. **声卡模块加载顺序**（`/etc/modules-load.d/sheng-audio.conf`）：
+   按序确保以下模块就位：`tx-macro` → `soundwire-qcom` → `wcd938x-sdw` → `wcd938x` → `sc8280xp`。
+2. **`q6apm-dai` 与 DSP 共享内存映射**：
+   基于内核 commit `ba63cef0d132` 本机编译 `sound/soc/qcom/qdsp6` 模块（固定 `CONFIG_LOCALVERSION=-sm8550-gba63cef0d132`），排查并解决首次探测时的 DSP 映射异常后，音频播放不再报 `rc = -22`。
+3. **修复 Dummy Output（UCM `HiFi.conf` 配置冲突）**：
+   - 原 `HiFi.conf` 声明了 `HDMI → hw:CardId,3`，但实际声卡仅存在 `pcm0p` / `pcm1p` / `pcm2c`（**没有 `pcm3`**）。
+   - PulseAudio / PipeWire ACP 探测 profile 时，只要 UCM 中任意一个声明的 PCM 打开失败，就会把整个 `HiFi` profile 丢弃，退化成 Dummy Output。
+   - 在 `HiFi.conf` 中注释掉不存在的 HDMI 段及暂未打通的录音段（`hw:CardId,2` 目前 `arecord` 打开正常但读取报 `EIO`）后，系统成功识别出 **`Speaker playback`** 与 **`Headphones playback`**，扬声器与耳机播放功能全部恢复正常。
+
+> 待办：继续排查 `arecord -D hw:0,2` 读取报 `EIO` 的原因，修好录音通路后再恢复 `HiFi.conf` 中的麦克风配置段。
 
 ---
 

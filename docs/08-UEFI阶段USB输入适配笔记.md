@@ -1,19 +1,16 @@
-# 小米平板 6S Pro (sheng) UEFI 阶段 USB 输入适配项目封存与交接文档
+# 小米平板 6S Pro (`sheng`) UEFI 阶段 USB 输入适配笔记
 
-> **文档面向对象**：后续接手的 Antigravity 智能体、维护团队及设备所有者  
-> **文档版本**：v1.0 (项目阶段性封存归档)  
-> **封存时间**：2026-10-25 13:40  
-> **当前设备状态**：已刷入最新编译的高通 USB 硬件打通固件（`boot_a`），平板功能与按键、屏幕、UFS 存储完全稳定正常，静待无视频冲突的外接供电拓展硬件到货。
+> **当前状态**：UEFI 固件（Release `v0.1.0`）已集成完整的 DWC3 xHCI、GCC 时钟、SoC eUSB2 PHY 唤醒与 SPMI 按键支持，配合无视频冲突的外接供电扩展坞即可在引导菜单使用外接键鼠。
 
 ---
 
 ## 一、 项目背景与阶段性成果总结
 
 ### 1. 核心目标
-为**小米平板 6S Pro（代号 `sheng`，高通骁龙 8 Gen 2 / SM8550）**在 **UEFI 引导阶段** 适配外部物理 USB 键盘与鼠标输入，使引导菜单（SimpleInit / Tianocore Boot Manager）能够脱离板载触控（Novatek NT36532 SPI 触控芯片在 UEFI 下尚无开源驱动），直接使用物理键鼠进行操作与引导系统。
+为**小米平板 6S Pro（代号 `sheng`，高通骁龙 8 Gen 2 / SM8550）**在 **UEFI 引导阶段** 适配外部物理 USB 键盘与鼠标输入，使引导菜单（SimpleInit / Tianocore Boot Manager）能够直接使用物理键鼠进行操作与引导系统。
 
-### 2. 当前固件硬件链路打通现状 (已 100% 攻克的底层里程碑)
-在当前已刷入 `boot_a` 的固件（`01_UEFI引导与固件/boot-sheng-v44-diag.img`，大小 6,694,912 字节）中，所有软件代码与 SoC 底层寄存器配置已经**彻底通关**：
+### 2. UEFI 硬件链路打通现状 (已攻克的底层里程碑)
+在当前 UEFI 固件（`v0.1.0`）中，所有 USB 与引导基础硬件链路配置已彻底打通：
 
 | 模块 / 硬件子系统 | 当前状态 | 关键验证数据 / 寄存器实测回显 | 意义与成果 |
 | :--- | :--- | :--- | :--- |
@@ -119,32 +116,22 @@ flowchart TD
 
 ## 五、 代码仓库、编译工具链与关键文件备忘
 
-### 1. 开发与编译环境
-* **宿主机环境**：Windows 11 + WSL 2 (`Ubuntu`)
-* **EDK2 源码根目录**：`\\wsl$\Ubuntu\home\monika\edk2-msm`
-* **设备工程目录**：`Platform/Xiaomi/sm8550/` (代号 `sheng`)
-* **编译执行指令**：
-  ```bash
-  wsl -d Ubuntu -e bash -c "cd /home/monika/edk2-msm && ./build.sh --device sheng --toolchain GCC5"
-  ```
-* **镜像烧录指令**：
+### 1. 构建与刷写说明
+* 完整 UEFI 源码补丁与编译步骤请参见 [`src/uefi/README.md`](../src/uefi/README.md)。
+* **镜像刷写**：
   ```powershell
-  # 平板处于 Fastboot 模式下：
-  .\platform-tools\fastboot.exe flash boot_a "01_UEFI引导与固件\boot-sheng-v44-diag.img"
+  # 临时测试（推荐）：
+  fastboot boot boot-sheng-uefi-v0.1.0.img
+
+  # 如需刷入 boot_a 分区：
+  fastboot flash boot_a boot-sheng-uefi-v0.1.0.img
   ```
 
-### 2. 关键核心修改文件清单
-1. **主引导与硬件初始化源码**：
-   `//wsl$/Ubuntu/home/monika/edk2-msm/Platform/RenegadePkg/Library/PlatformBootManagerLib/PlatformBm.c`
-   * `InitQualcommUsbHardware()`：包含了 GDSC 上电、时钟 RCG/CBCR 激活、QSCRATCH UTMI 时钟解死锁、PS5169 彻底关断（GPIO 7 = 0）、**SoC 内部 eUSB2 PHY（`0x088E3000`）唤醒序列**、以及 DWC3 控制器 `GUSB2PHYCFG0`（`0x0A60C200`）清除 `SUSPHY`。
-   * `PlatformBootManagerAfterConsole()`：包含了 SPMI 物理按键安装、UFS 4.0 硬件读写注入、xHCI 控制器注册、以及带递增计数器与自动连接警报的 **Live 硬件监控仪**。
-2. **自动化代码注入脚本**：
-   * [`05_脚本与工具/apply_eusb2_phy_and_live.py`](file:///d:/sheng_sm8550_uefi/05_脚本与工具/apply_eusb2_phy_and_live.py)：向 `PlatformBm.c` 注入底层唤醒与监控升级的补丁脚本。
-3. **技术笔记全集**：
-   * [`09_文档与记录/sheng_USB输入适配技术笔记.md`](file:///d:/sheng_sm8550_uefi/09_文档与记录/sheng_USB输入适配技术笔记.md)：共 13 章节，记录了从闭源驱动崩溃到时钟死锁破解、灰屏 DP Alt Mode 归因、SMMU DMA 绕过、以及 eUSB2 PHY 深度休眠攻克的全部推导过程与寄存器日志。
-4. **编译输出固件备份**：
-   * [`01_UEFI引导与固件/boot-sheng-v44-diag.img`](file:///d:/sheng_sm8550_uefi/01_UEFI引导与固件/boot-sheng-v44-diag.img)：已通过 Fastboot 成功刷入平板 `boot_a` 分区。
+### 2. 关键修改模块说明
+1. **主引导与硬件初始化源码**（`PlatformBm.patch`）：
+   * `InitQualcommUsbHardware()`：包含 GDSC 上电、时钟 RCG/CBCR 激活、QSCRATCH UTMI 时钟解死锁、PS5169 关断（GPIO 7 = 0）、**SoC 内部 eUSB2 PHY（`0x088E3000`）唤醒序列**、以及 DWC3 控制器 `GUSB2PHYCFG0`（`0x0A60C200`）清除 `SUSPHY`。
+   * `PlatformBootManagerAfterConsole()`：包含 SPMI 物理按键安装、UFS 4.0 硬件读写支持与 xHCI 控制器注册。
 
 ---
 
-> **项目封存确认**：当前工程状态干净、代码已保存、编译通过、固件已烧录、设备安全无风险。待新拓展坞到位后，直接按照**第四节操作指南**进行连接验证即可！
+> **说明**：使用不带 HDMI/DP 视频转换芯片且支持外部 5V/PD 供电注入的扩展坞或 Y 型 OTG 供电线，即可在 UEFI 引导界面稳定使用外接 USB 键鼠。

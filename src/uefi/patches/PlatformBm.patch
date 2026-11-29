@@ -2088,7 +2088,7 @@ index 8f3cb32..4ab05c1 100644
 +  UINT32 V24;
  
 -  DEBUG((DEBUG_INFO, "%a: processing capsules ...\n", __FUNCTION__));
-+  TouchSay ("======== v98: TLMM at 0x0F100000, direct MMIO ========");
++  TouchSay ("======== sheng UEFI v0.1.0: TLMM 0x0F100000 ========");
  
 -  Status = gBS->LocateProtocol(
 -      &gEsrtManagementProtocolGuid, NULL, (VOID **)&EsrtManagement);
@@ -2159,7 +2159,7 @@ index 8f3cb32..4ab05c1 100644
 -    DEBUG(
 -        (DEBUG_WARN, "%a: capsule update successful, resetting ...\n",
 -         __FUNCTION__));
-+  TouchSay ("======== v98 DONE: PINMUX ARMED ========");
++  TouchSay ("======== sheng UEFI v0.1.0: PINMUX ARMED ========");
  
 -    gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
 -    CpuDeadLoop();

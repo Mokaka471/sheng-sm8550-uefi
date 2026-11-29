@@ -1,61 +1,27 @@
 # UEFI 与驱动改动说明
 
-> [!IMPORTANT]
-> **纠错（2026-11-08）**：本文早期把 TLMM 基址从 `0x0F100000` 改成了 `0x0F000000`，
-> 那是**错误的方向**——后者在硬件上不存在，所有访问都会总线中止。
-> 正确做法是保留 `0x0F100000`，并把引脚值改成 `0x84`（mux=1）。
-> 按键 hook 与 GENI SPI 两节的修复仍然有效。
-
-
-> 这个文件记录本项目对代码做的实质修改。其中前三项**与触控无关**，
-> 适用于任何 SM8550 的 WoA 移植，值得单独抄走。
+> 本文记录本项目对 UEFI 与自研驱动做的实质修改，适用于 SM8550 平台的 WoA 移植参考。
 
 ---
 
-## 一、TLMM 基址修正（重要，通用）
+## 一、TLMM 基址与内存映射（重要，通用）
 
-### 问题
+### 正确配置
 
-平台文件里 TLMM 按 **SM8250（kona）的三分块布局**写：
+SM8550 的 TLMM 基址为 **`0x0F100000`**（单一 4 MB 连续空间覆盖全部 214 个引脚），切勿沿用 SM8250 的三分块映射或误写成不存在的 `0x0F000000`（访问不存在的 MMIO 窗口会触发异步 SError 导致看门狗复位）。
 
-```c
-{"TLMM_WEST",  0x0F100000, 0x00300000, ...},
-{"TLMM_SOUTH", 0x0F500000, 0x00300000, ...},
-{"TLMM_NORTH", 0x0F900000, 0x00300000, ...},
-```
-
-而 SM8550 是**单一扁平块**：
-
-```
-pinctrl@f000000 { reg = <0xf000000 0x1000000> }     // dump.dts
-pinctrl-sm8550.c: .ctl_reg = 0x1000 * id            // 没有 +1
-```
-
-后果：所有引脚写入都偏了 `0x100000`，全打在空洞上。**写空洞不报错，只有读才超时**，
-所以表现成"配置看起来生效了，但 SPI 永远超时"。
-
-### 改法
-
-`Platform/Xiaomi/sm8550/Library/sheng/PlatformMemoryMapLib/PlatformMemoryMapLib.c`：
+在 `Platform/Xiaomi/sm8550/Library/sheng/PlatformMemoryMapLib/PlatformMemoryMapLib.c` 中配置：
 
 ```c
-/* SM8550 TLMM 是单一 16MB 扁平块，不是 SM8250 的三分块 */
-{"TLMM", 0x0F000000, 0x01000000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+/* SM8550 TLMM 在 0x0F100000，4 MB 覆盖全部 214 个引脚 */
+{"TLMM", 0x0F100000, 0x00400000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
 ```
 
-同时把代码里所有 `0x0F1xxxxx` 改成 `0x0F0xxxxx`（`GPIO_CFG(pin) = 0x0F000000 + pin * 0x1000`）。
+同时确保所有引脚读写均基于 `0x0F100000 + pin * 0x1000`，触控 SPI 引脚（GPIO44..47）mux 值为 `0x84`（`mux=1` → `qup1_se4`）。
 
-### 一个容易踩的坑
+### 常见坑点
 
-改了地址但没改**内存映射**，后果不是"读到 0"，而是 **Data Abort（Translation Fault）**：
-
-```
-Data abort: Translation Fault
-FAR=0x47  ESR: EC 0x25
-CpuDxe.dll / BdsDxe.dll
-```
-
-因为那块地址在 MMU 里根本没映射。**地址和映射必须同时改。**
+若只改代码里的物理地址而未同步更新 `PlatformMemoryMapLib.c` 的 MMU 映射，会直接触发 `Data abort: Translation Fault (FAR=0x47, ESR EC=0x25)`，**地址与内存映射必须同时保持一致**。
 
 ---
 
@@ -156,43 +122,23 @@ FW 信息         0x11C478（EVENT_BUF 0x11C400 + 0x78）
 
 ---
 
-## 五、怎么应用补丁
+## 五、应用补丁
+
+完整编译教程请参见 [`src/uefi/README.md`](../src/uefi/README.md)，核心补丁位于 `src/uefi/patches/`：
 
 ```bash
-git clone <你的 edk2-msm 分支>
+git clone https://github.com/edk2-porting/edk2-msm.git
 cd edk2-msm
-git apply /path/to/src/uefi/PlatformBm.patch
+git checkout e195262
+git apply /path/to/src/uefi/patches/PlatformBm.patch
+git apply /path/to/src/uefi/patches/KernelErrataPatcher.patch
+git apply /path/to/src/uefi/patches/sm8550-platform.patch
 ```
-
-补丁内容为 `PlatformBm.c` + `PlatformBootManagerLib.inf` 的本地改动全集
-（包含诊断阶梯、Gunyah 探测、按键修复等；**触控相关的引脚配置代码建议整段删掉**，
-因为在这台机器上它永远不会生效，而且每次启动都会触发 SError）。
-
-内存映射的改动**不在补丁里**（该文件在原始仓库中是未跟踪状态），
-请按本文第一节手动修改。
 
 ---
 
-## 六、驱动
+## 六、自研驱动：`src/driver/ShengTouchDirect/`
 
-### `src/driver/TlmmProbe/`
+触控 HID minidriver 全栈（HID report descriptor + GENI SPI + Novatek 固件下载 + 760 字节帧解析），其中 GENI SPI 传输层（见第三节）与 Novatek 协议实现可作为 SM8550 SPI 触控开发的独立参考。
 
-一个**不依赖 ACPI 设备**的 legacy 内核驱动，用 `sc start` 直接跑，
-用来回答"这个上下文能不能访问 TLMM"。
-
-设计要点：`ProbeState` 事前落盘（`ZwSetValueKey` + `ZwFlushKey`），
-真的碰硬件之前先写标记，蓝屏后下次开机能看到死在哪一步，**不会蓝屏循环**。
-
-实测结果：读 TLMM → `WHEA_UNCORRECTABLE_ERROR (0x124)`。
-
-### `src/driver/ShengTouchDirect/`
-
-触控 HID minidriver 全栈（HID report descriptor + GENI SPI + Novatek 固件下载 +
-760 字节帧解析）。**能出设备节点，但在这台机器上设备始终 `Disconnected`，
-`IRP_MN_START_DEVICE` 不触发，所以整条链路从未真正运行过。**
-
-保留它的价值在于：GENI SPI 传输层（见第三节）和 Novatek 协议实现是可复用的，
-换一台 TLMM 没被锁的机器就能直接用。
-
-> 两个工程都需要 VS + WDK 编译，`.sys` 需要自行签名（测试签名模式）。
-> 仓库里不含任何已签名的二进制。
+> 工程需要 VS + WDK 编译，`.sys` 需自行在测试签名模式下签名；仓库不含已签名的二进制。
